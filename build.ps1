@@ -12,6 +12,7 @@ Write-Host "Installing dependencies into .venv..."
 & $venvPython -m pip install -r requirements.txt
 
 & $venvPython prepare_tcltk.py
+& $venvPython prepare_icon.py
 
 $ffmpegExe = Join-Path $PSScriptRoot "vendor\ffmpeg\ffmpeg.exe"
 if (-not (Test-Path $ffmpegExe)) {

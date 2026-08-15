@@ -17,6 +17,7 @@ DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 OutputDir=..\dist
 OutputBaseFilename=NBoard-Setup
+SetupIconFile=..\resources\icon.ico
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern

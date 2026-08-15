@@ -39,11 +39,22 @@ tcltk_datas = collect_dir_datas(tcl_data_dir, "_tcl_data") + collect_dir_datas(
     tk_data_dir, "_tk_data"
 )
 
+icon_png = Path("resources/icon.png")
+icon_ico = Path("resources/icon.ico")
+if not icon_png.is_file():
+    raise SystemExit("Missing resources/icon.png")
+if not icon_ico.is_file():
+    raise SystemExit("Missing resources/icon.ico — run .\\build.ps1 or python prepare_icon.py")
+resource_datas = [
+    (str(icon_png), "resources"),
+    (str(icon_ico), "resources"),
+]
+
 a = Analysis(
     ["soundboard.py"],
     pathex=[],
     binaries=ctk_binaries + sd_binaries + sc_binaries + ffmpeg_binaries,
-    datas=ctk_datas + sd_datas + sc_datas + tcltk_datas,
+    datas=ctk_datas + sd_datas + sc_datas + tcltk_datas + resource_datas,
     hiddenimports=ctk_hiddenimports + sd_hiddenimports + sc_hiddenimports,
     hookspath=[],
     hooksconfig={},
@@ -76,4 +87,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=str(icon_ico),
 )

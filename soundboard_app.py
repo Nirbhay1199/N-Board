@@ -28,6 +28,7 @@ from audio_engine import (
     SAMPLE_RATE,
 )
 from hotkey_listener import HotkeyListener, vk_to_label
+from single_instance import enforce_single_instance
 
 BUTTON_SIZE = (140, 80)
 TILE_PADX = 16
@@ -49,6 +50,27 @@ def legacy_config_path() -> Path:
 
 def recordings_dir() -> Path:
     return nboard_dir()
+
+
+def resource_path(name: str) -> Path:
+    if getattr(sys, "frozen", False):
+        return Path(sys._MEIPASS) / "resources" / name
+    return Path(__file__).resolve().parent / "resources" / name
+
+
+def set_window_icon(window) -> None:
+    ico = resource_path("icon.ico")
+    png = resource_path("icon.png")
+    try:
+        if sys.platform == "win32" and ico.is_file():
+            window.iconbitmap(default=str(ico))
+            return
+        if png.is_file():
+            from tkinter import PhotoImage
+
+            window.iconphoto(True, PhotoImage(file=str(png)))
+    except Exception:
+        pass
 
 
 def format_time(seconds: float) -> str:
@@ -700,6 +722,137 @@ class AddSoundDialog(ctk.CTkToplevel):
         self.destroy()
 
 
+ONBOARDING_PAGES: list[tuple[str, str]] = [
+    (
+        "Welcome to N board",
+        "N board mixes your microphone and sound clips, then sends the audio to "
+        "other apps through VB-Audio Virtual Cable.\n\n"
+        "Use it in Discord, Google Meet, games, or anywhere you select "
+        "CABLE Input as your microphone.",
+    ),
+    (
+        "Set up audio devices",
+        "Open Settings and choose:\n\n"
+        "• Microphone — your real mic\n"
+        "• Output — CABLE Input (VB-Audio Virtual Cable)\n"
+        "• Listen on — your headphones or speakers\n\n"
+        "In other apps, set the microphone to CABLE Input so they hear "
+        "your mic plus soundboard clips.",
+    ),
+    (
+        "Play sounds",
+        "Click the + tile to add a local file or YouTube clip.\n\n"
+        "Click a sound tile to play it. Right-click a tile to edit or delete.\n\n"
+        "Use Stop sound to stop playback. Only one clip plays at a time.",
+    ),
+    (
+        "Record system audio",
+        "Click Record to capture what is playing on your PC — YouTube, Meet, "
+        "Spotify, and more.\n\n"
+        "Click Stop, name the clip, and it is saved to Downloads\\NBoard and "
+        "added to your sound list.",
+    ),
+    (
+        "Controls and hotkeys",
+        "• Listen locally — hear soundboard clips on your speakers (not your mic)\n"
+        "• Play key — global hotkey to play or pause the last sound\n"
+        "• Mic / Sounds / Master — volume sliders for each source\n"
+        "• Mute mic — mute your microphone in the mix",
+    ),
+    (
+        "You are ready",
+        "Open Settings to verify your devices, then add your first sounds.\n\n"
+        "Your config and recordings are saved in Downloads\\NBoard.",
+    ),
+]
+
+
+class OnboardingDialog(ctk.CTkToplevel):
+    def __init__(self, parent: ctk.CTk):
+        super().__init__(parent)
+        self.title("Welcome to N board")
+        self.geometry("560x460")
+        self.resizable(False, False)
+        self.completed = False
+        self._page = 0
+
+        self.title_label = ctk.CTkLabel(
+            self,
+            text="",
+            font=ctk.CTkFont(size=22, weight="bold"),
+            anchor="w",
+        )
+        self.title_label.pack(fill="x", padx=24, pady=(24, 8))
+
+        self.progress_label = ctk.CTkLabel(
+            self,
+            text="",
+            text_color="gray70",
+            anchor="w",
+        )
+        self.progress_label.pack(fill="x", padx=24, pady=(0, 8))
+
+        self.body = ctk.CTkTextbox(self, height=240, wrap="word", activate_scrollbars=True)
+        self.body.pack(fill="both", expand=True, padx=24, pady=(0, 16))
+        self.body.configure(state="disabled")
+
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.pack(fill="x", padx=24, pady=(0, 24))
+
+        self.back_btn = ctk.CTkButton(
+            footer,
+            text="Back",
+            width=100,
+            fg_color="gray",
+            command=self._back,
+        )
+        self.back_btn.pack(side="left")
+
+        self.next_btn = ctk.CTkButton(
+            footer,
+            text="Next",
+            width=120,
+            command=self._next,
+        )
+        self.next_btn.pack(side="right")
+
+        self.protocol("WM_DELETE_WINDOW", self._skip)
+        self._render_page()
+        prepare_modal_dialog(self, parent)
+
+    def _render_page(self) -> None:
+        title, body = ONBOARDING_PAGES[self._page]
+        total = len(ONBOARDING_PAGES)
+        self.title_label.configure(text=title)
+        self.progress_label.configure(text=f"Step {self._page + 1} of {total}")
+        self.body.configure(state="normal")
+        self.body.delete("1.0", "end")
+        self.body.insert("1.0", body)
+        self.body.configure(state="disabled")
+        self.back_btn.configure(state="normal" if self._page > 0 else "disabled")
+        self.next_btn.configure(text="Get started" if self._page == total - 1 else "Next")
+
+    def _back(self) -> None:
+        if self._page > 0:
+            self._page -= 1
+            self._render_page()
+
+    def _next(self) -> None:
+        if self._page < len(ONBOARDING_PAGES) - 1:
+            self._page += 1
+            self._render_page()
+            return
+        self._finish()
+
+    def _skip(self) -> None:
+        self._finish()
+
+    def _finish(self) -> None:
+        self.completed = True
+        self.grab_release()
+        self.destroy()
+
+
 class SoundboardApp(ctk.CTk):
     def __init__(self):
         super().__init__()
@@ -708,6 +861,7 @@ class SoundboardApp(ctk.CTk):
         ctk.set_default_color_theme("blue")
 
         self.title("N board")
+        set_window_icon(self)
         self.geometry("680x580")
         self.minsize(520, 480)
 
@@ -726,6 +880,7 @@ class SoundboardApp(ctk.CTk):
                 "mic_gain": 1.0,
                 "sound_gain": 0.8,
                 "master_volume": 1.0,
+                "onboarding_complete": False,
             }
             save_config(self.config_data)
         self.sources: list[SoundSource] = config_to_sources(self.config_data)
@@ -786,6 +941,16 @@ class SoundboardApp(ctk.CTk):
         self._hotkey_listener.start()
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.after(100, self._maybe_show_onboarding)
+
+    def _maybe_show_onboarding(self) -> None:
+        if self.config_data.get("onboarding_complete"):
+            return
+        dialog = OnboardingDialog(self)
+        self.wait_window(dialog)
+        if dialog.completed:
+            self.config_data["onboarding_complete"] = True
+            self._persist_settings()
 
     def _build_ui(self) -> None:
         header = ctk.CTkFrame(self, fg_color="transparent")
@@ -1550,11 +1715,20 @@ class SoundboardApp(ctk.CTk):
             "master_volume": self.engine.master_volume,
             "hotkey_vk": self._hotkey_vk,
             "hotkey_mode": self._hotkey_mode,
+            "onboarding_complete": bool(self.config_data.get("onboarding_complete", False)),
         }
         save_config(sources_to_config(self.sources, settings))
 
     def _persist(self) -> None:
         self._persist_settings()
+
+    def bring_to_front(self) -> None:
+        if self.state() == "iconic":
+            self.deiconify()
+        self.lift()
+        self.attributes("-topmost", True)
+        self.after(50, lambda: self.attributes("-topmost", False))
+        self.focus_force()
 
     def _on_close(self) -> None:
         self._hotkey_listener.stop()
@@ -1577,7 +1751,15 @@ def sd_name(device_index: int | None) -> str:
 
 
 def main() -> None:
+    app_ref: list[SoundboardApp] = []
+
+    def on_activate() -> None:
+        if app_ref:
+            app_ref[0].after(0, app_ref[0].bring_to_front)
+
+    enforce_single_instance(on_activate)
     app = SoundboardApp()
+    app_ref.append(app)
     app.mainloop()
 
 
