@@ -42,18 +42,15 @@ for _char in "ABCDEFGHIJKLMNOPQRSTUVWXYZ":
 _register("Space", 0x20)
 for _i in range(1, 13):
     _register(f"F{_i}", 0x6F + _i)
+for _digit in "0123456789":
+    _register(_digit, ord(_digit))
 
-HOTKEY_CHOICES: list[tuple[str, int]] = [(char, ord(char)) for char in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"]
-HOTKEY_CHOICES.append(("Space", 0x20))
-HOTKEY_CHOICES.extend((f"F{i}", 0x6F + i) for i in range(1, 13))
+# Keys that should not be assignable as play keys.
+_BLOCKED_VK = {VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, 0x10}  # Shift
 
 
 def vk_to_label(vk_code: int) -> str:
-    return _VK_TO_LABEL.get(vk_code, "V")
-
-
-def label_to_vk(label: str) -> int:
-    return _LABEL_TO_VK.get(label, VK_V)
+    return _VK_TO_LABEL.get(vk_code, f"Key 0x{vk_code:02X}")
 
 
 class KBDLLHOOKSTRUCT(ctypes.Structure):
@@ -102,6 +99,7 @@ class HotkeyListener:
         self._stop = threading.Event()
         self._events: queue.SimpleQueue[str] = queue.SimpleQueue()
         self._proc = LowLevelKeyboardProc(self._hook_proc)
+        self._capturing = False
         self.installed = False
         self.error: str | None = None
 
@@ -112,9 +110,18 @@ class HotkeyListener:
     def _hook_proc(self, nCode: int, wParam: wintypes.WPARAM, lParam: wintypes.LPARAM) -> int:
         if nCode >= 0:
             kb = ctypes.cast(lParam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-            if kb.vkCode == self._vk_code and not _modifier_keys_down():
-                is_up = bool(kb.flags & LLKHF_UP)
-                if wParam in (WM_KEYDOWN, WM_SYSKEYDOWN) and not is_up:
+            is_up = bool(kb.flags & LLKHF_UP)
+            is_down = wParam in (WM_KEYDOWN, WM_SYSKEYDOWN) and not is_up
+
+            if self._capturing and is_down:
+                if kb.vkCode == 0x1B:
+                    self._capturing = False
+                    self._events.put("capture:cancel")
+                elif kb.vkCode not in _BLOCKED_VK and not _modifier_keys_down():
+                    self._capturing = False
+                    self._events.put(f"capture:{kb.vkCode}")
+            elif kb.vkCode == self._vk_code and not _modifier_keys_down():
+                if is_down:
                     if not self._key_held:
                         self._key_held = True
                         self._events.put("press")
@@ -125,6 +132,18 @@ class HotkeyListener:
 
         hook = self._hook if self._hook is not None else wintypes.HHOOK(0)
         return user32.CallNextHookEx(hook, nCode, wParam, lParam)
+
+    def begin_capture(self) -> None:
+        self._capturing = True
+        self._key_held = False
+        self._clear_events()
+
+    def cancel_capture(self) -> None:
+        self._capturing = False
+
+    @property
+    def capturing(self) -> bool:
+        return self._capturing
 
     def poll(self) -> list[str]:
         events: list[str] = []
@@ -153,15 +172,10 @@ class HotkeyListener:
         self._thread.join(timeout=1.0)
         return self.installed
 
-    def set_vk_code(self, vk_code: int) -> bool:
-        if vk_code == self._vk_code and self.installed:
-            return True
-        was_running = self.installed
-        self.stop()
+    def set_vk_code(self, vk_code: int) -> None:
         self._vk_code = vk_code
         self._key_held = False
         self._clear_events()
-        return self.start() if was_running else True
 
     def _run(self) -> None:
         self._thread_id = kernel32.GetCurrentThreadId()

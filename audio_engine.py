@@ -395,6 +395,7 @@ class _SlotPlayer:
         self._source_type = SourceType.FILE
         self._start_time: float | None = None
         self._end_time: float | None = None
+        self._load_lock = threading.Lock()
 
     def _clear_buffer(self) -> None:
         self._pcm = np.empty((0, CHANNELS), dtype=np.float32)
@@ -435,39 +436,33 @@ class _SlotPlayer:
         while self._running:
             time.sleep(0.05)
 
-    def start(
+    def _cleanup_ffmpeg(self) -> None:
+        ffmpeg = self._ffmpeg
+        self._ffmpeg = None
+        if ffmpeg is not None:
+            if ffmpeg.stdout is not None:
+                try:
+                    ffmpeg.stdout.close()
+                except OSError:
+                    pass
+            ffmpeg.terminate()
+            try:
+                ffmpeg.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                ffmpeg.kill()
+
+    def _try_decode(
         self,
-        source: str,
+        generation: int,
+        audio_url: str,
+        headers: str | None,
         source_type: SourceType,
-        loop: bool = False,
-        start_time: float | None = None,
-        end_time: float | None = None,
-    ) -> None:
-        self.stop()
-        self.loop = loop
-        self._source = source
-        self._source_type = source_type
-        self._start_time = start_time
-        self._end_time = end_time
+        start_time: float | None,
+        end_time: float | None,
+    ) -> str:
+        """Load audio into memory. Returns 'ok', 'empty', or 'cancelled'."""
         self._ready.clear()
-
-        with self._lock:
-            self._generation += 1
-            generation = self._generation
-            self._running = True
-            self._paused = False
-
-        try:
-            audio_url, headers = resolve_audio_url(source, source_type)
-        except Exception:
-            with self._lock:
-                if self._generation == generation:
-                    self._running = False
-            raise
-
-        with self._lock:
-            if self._generation != generation:
-                return
+        self._clear_buffer()
 
         self._ffmpeg = subprocess.Popen(
             _ffmpeg_input_args(audio_url, headers, source_type, start_time, end_time)
@@ -487,48 +482,96 @@ class _SlotPlayer:
 
         with self._lock:
             if self._generation != generation:
-                ffmpeg = self._ffmpeg
-                self._ffmpeg = None
-                if ffmpeg is not None:
-                    ffmpeg.terminate()
-                self._running = False
-                return
+                self._cleanup_ffmpeg()
+                return "cancelled"
 
         self._thread = threading.Thread(target=self._reader, daemon=True)
         self._thread.start()
 
         if not self._ready.wait(timeout=120):
-            self.stop()
-            raise RuntimeError("Timed out while loading audio.")
+            with self._lock:
+                self._running = False
+            self._cleanup_ffmpeg()
+            with self._lock:
+                if self._generation != generation:
+                    return "cancelled"
+            return "empty"
 
         with self._lock:
             if self._generation != generation:
-                return
+                return "cancelled"
             if self._pcm.size == 0:
                 self._running = False
-                raise RuntimeError("No audio could be decoded.")
-
+                return "empty"
             if self._ffmpeg is not None and self._ffmpeg.poll() is None:
-                self._ffmpeg.terminate()
+                self._cleanup_ffmpeg()
+        return "ok"
 
-    def stop(self) -> None:
+    def start(
+        self,
+        source: str,
+        source_type: SourceType,
+        loop: bool = False,
+        start_time: float | None = None,
+        end_time: float | None = None,
+    ) -> None:
+        with self._load_lock:
+            self._stop_unlocked()
+            self.loop = loop
+            self._source = source
+            self._source_type = source_type
+            self._start_time = start_time
+            self._end_time = end_time
+
+            attempts = 3 if source_type == SourceType.YOUTUBE else 2
+
+            for attempt in range(attempts):
+                with self._lock:
+                    self._generation += 1
+                    generation = self._generation
+                    self._running = True
+                    self._paused = False
+
+                try:
+                    audio_url, headers = resolve_audio_url(source, source_type)
+                except Exception:
+                    with self._lock:
+                        if self._generation == generation:
+                            self._running = False
+                    raise
+
+                with self._lock:
+                    if self._generation != generation:
+                        return
+
+                result = self._try_decode(
+                    generation, audio_url, headers, source_type, start_time, end_time
+                )
+                if result == "ok":
+                    return
+                if result == "cancelled":
+                    return
+
+                self._cleanup_ffmpeg()
+                if attempt + 1 < attempts:
+                    time.sleep(0.4 * (attempt + 1))
+
+            with self._lock:
+                self._running = False
+            raise RuntimeError("No audio could be decoded.")
+
+    def _stop_unlocked(self) -> None:
         with self._lock:
             self._generation += 1
             self._running = False
             self._paused = False
-            ffmpeg = self._ffmpeg
-            self._ffmpeg = None
-
-        if ffmpeg is not None:
-            if ffmpeg.stdout is not None:
-                try:
-                    ffmpeg.stdout.close()
-                except OSError:
-                    pass
-            ffmpeg.terminate()
-
+        self._cleanup_ffmpeg()
         self._ready.set()
         self._clear_buffer()
+
+    def stop(self) -> None:
+        with self._load_lock:
+            self._stop_unlocked()
 
     def is_active(self) -> bool:
         with self._lock:
@@ -911,8 +954,7 @@ class AudioEngine:
         status: sd.CallbackFlags,
     ) -> None:
         with self._players_lock:
-            active = [p for p in self._players.values() if p.is_active()]
-            players = [p for p in active if p.is_playing()]
+            players = [p for p in self._players.values() if p.is_playing()]
 
         sound_mix = np.zeros((frames, CHANNELS), dtype=np.float32)
         for player in players:
@@ -933,9 +975,7 @@ class AudioEngine:
         outdata[:] = mixed
 
         if self.monitor_enabled and self._monitor_stream is not None:
-            # Local listen gets sounds while playing/paused, but mic only when idle.
-            monitor_source = sound_mix if active else sound_mix + mic_mix
-            monitor_mix = monitor_source * self.master_volume
+            monitor_mix = sound_mix * self.master_volume
             monitor_peak = float(np.max(np.abs(monitor_mix))) if monitor_mix.size else 0.0
             if monitor_peak > 1.0:
                 monitor_mix /= monitor_peak

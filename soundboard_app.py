@@ -7,7 +7,6 @@ import os
 import sys
 import threading
 import uuid
-import tkinter as tk
 from pathlib import Path
 from tkinter import filedialog, messagebox
 
@@ -24,18 +23,38 @@ from audio_engine import (
     list_output_devices,
     parse_timestamp,
 )
-from hotkey_listener import HOTKEY_CHOICES, HotkeyListener, label_to_vk, vk_to_label
+from hotkey_listener import HotkeyListener, vk_to_label
 
 CONFIG_DIR = Path(os.environ.get("APPDATA", ".")) / "SoundBoard"
 CONFIG_PATH = CONFIG_DIR / "config.json"
-COLUMNS = 4
 BUTTON_SIZE = (140, 80)
+TILE_PADX = 16
+MARQUEE_SPEED_MS = 35
+MARQUEE_SEPARATOR = "   •   "
 
 
 def format_time(seconds: float) -> str:
     total = max(0, int(seconds))
     minutes, secs = divmod(total, 60)
     return f"{minutes}:{secs:02d}"
+
+
+def prepare_modal_dialog(dialog: ctk.CTkToplevel, parent: ctk.CTk) -> None:
+    dialog.transient(parent)
+    dialog.update_idletasks()
+    parent.update_idletasks()
+    width = max(dialog.winfo_width(), dialog.winfo_reqwidth())
+    height = max(dialog.winfo_height(), dialog.winfo_reqheight())
+    x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
+    y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 2)
+    dialog.geometry(f"+{x}+{y}")
+    dialog.lift(parent)
+    dialog.focus_force()
+    try:
+        dialog.wait_visibility()
+    except Exception:
+        pass
+    dialog.grab_set()
 
 
 def load_config() -> dict:
@@ -90,43 +109,320 @@ def sources_to_config(sources: list[SoundSource], settings: dict) -> dict:
     }
 
 
-class SoundButton(ctk.CTkButton):
+class SoundContextMenu(ctk.CTkToplevel):
+    _instance: SoundContextMenu | None = None
+
+    @classmethod
+    def show(cls, parent, x: int, y: int, on_edit, on_delete) -> None:
+        if cls._instance is not None:
+            cls._instance.close()
+        cls(parent, x, y, on_edit, on_delete)
+
+    def __init__(self, parent, x: int, y: int, on_edit, on_delete):
+        super().__init__(parent)
+        SoundContextMenu._instance = self
+
+        self._on_edit = on_edit
+        self._on_delete = on_delete
+
+        self.overrideredirect(True)
+        self.attributes("-topmost", True)
+
+        if sys.platform == "win32":
+            self.configure(fg_color="#010101")
+            self.wm_attributes("-transparentcolor", "#010101")
+        else:
+            self.configure(fg_color="transparent")
+
+        panel = ctk.CTkFrame(self, corner_radius=12, border_width=1)
+        panel.pack()
+
+        ctk.CTkButton(
+            panel,
+            text="Edit",
+            width=130,
+            height=32,
+            corner_radius=6,
+            anchor="w",
+            command=self._choose_edit,
+        ).pack(padx=4, pady=(4, 2))
+
+        ctk.CTkButton(
+            panel,
+            text="Delete",
+            width=130,
+            height=32,
+            corner_radius=6,
+            anchor="w",
+            fg_color="#c0392b",
+            hover_color="#922b21",
+            command=self._choose_delete,
+        ).pack(padx=4, pady=(2, 4))
+
+        self.update_idletasks()
+        self.geometry(f"+{x}+{y}")
+        self.after(10, self._bind_dismiss)
+
+    def _bind_dismiss(self) -> None:
+        self.bind_all("<Button-1>", self._dismiss_on_click, add="+")
+        self.bind_all("<Button-3>", self._dismiss_on_click, add="+")
+        self.bind("<Escape>", lambda _e: self.close(), add="+")
+
+    def _click_targets_menu_button(self, widget) -> bool:
+        current = widget
+        while current is not None and current != self:
+            if isinstance(current, ctk.CTkButton):
+                parent = current.master
+                while parent is not None:
+                    if parent == self:
+                        return True
+                    parent = getattr(parent, "master", None)
+            current = getattr(current, "master", None)
+        return False
+
+    def _dismiss_on_click(self, event) -> None:
+        if not self.winfo_exists():
+            return
+        if self._click_targets_menu_button(event.widget):
+            return
+        self.close()
+
+    def close(self) -> None:
+        try:
+            self.unbind_all("<Button-1>")
+            self.unbind_all("<Button-3>")
+        except Exception:
+            pass
+        if SoundContextMenu._instance is self:
+            SoundContextMenu._instance = None
+        if self.winfo_exists():
+            self.destroy()
+
+    def _choose_edit(self) -> None:
+        self.close()
+        self._on_edit()
+
+    def _choose_delete(self) -> None:
+        self.close()
+        self._on_delete()
+
+
+class MarqueeLabel(ctk.CTkFrame):
+    def __init__(self, master, text: str = "", font=None, text_color=None, **kwargs):
+        super().__init__(master, fg_color="transparent", **kwargs)
+        self._font = font or ctk.CTkFont(size=14, weight="bold")
+        self._full_text = text
+        self._after_id: str | None = None
+        self._running = False
+        self._offset = 0
+        self._segment_w = 0
+
+        self._label = ctk.CTkLabel(
+            self,
+            text=text,
+            font=self._font,
+            fg_color="transparent",
+            text_color=text_color,
+        )
+        self._label.place(relx=0.5, rely=0.5, anchor="center")
+        self.bind("<Configure>", lambda _e: self.after_idle(self._sync), add="+")
+
+    def set_text(self, text: str) -> None:
+        self._full_text = text
+        self._stop()
+        self._label.configure(text=text)
+        self.after_idle(self._sync)
+
+    def set_text_color(self, color) -> None:
+        self._label.configure(text_color=color)
+
+    def _stop(self) -> None:
+        self._running = False
+        if self._after_id is not None:
+            self.after_cancel(self._after_id)
+            self._after_id = None
+        self._offset = 0
+
+    def _measure(self, text: str) -> int:
+        self._label.configure(text=text)
+        self.update_idletasks()
+        return self._label.winfo_reqwidth()
+
+    def _sync(self) -> None:
+        if not self.winfo_exists():
+            return
+        self._stop()
+        width = self.winfo_width()
+        if width <= 1:
+            return
+
+        text_w = self._measure(self._full_text)
+        if text_w <= width - 4:
+            self._label.configure(text=self._full_text)
+            self._label.place(relx=0.5, rely=0.5, anchor="center")
+            return
+
+        segment = self._full_text + MARQUEE_SEPARATOR
+        self._segment_w = self._measure(segment)
+        if self._segment_w <= 0:
+            return
+
+        repeats = max(3, width // self._segment_w + 2)
+        self._label.configure(text=segment * repeats)
+        self._running = True
+        self._offset = 0
+        self._scroll()
+
+    def _scroll(self) -> None:
+        if not self.winfo_exists() or not self._running or self._segment_w <= 0:
+            return
+        self._label.place(x=-self._offset, rely=0.5, anchor="w")
+        self._offset = (self._offset + 1) % self._segment_w
+        self._after_id = self.after(MARQUEE_SPEED_MS, self._scroll)
+
+    def destroy(self) -> None:
+        self._stop()
+        super().destroy()
+
+
+class SoundButton(ctk.CTkFrame):
     def __init__(self, master, source: SoundSource, on_play, on_edit, on_delete, **kwargs):
         super().__init__(
             master,
-            text=source.name,
             width=BUTTON_SIZE[0],
             height=BUTTON_SIZE[1],
-            font=ctk.CTkFont(size=14, weight="bold"),
+            corner_radius=6,
             **kwargs,
         )
+        self.grid_propagate(False)
+        self.pack_propagate(False)
+
         self.source = source
         self._playing = False
         self._on_play = on_play
         self._on_edit = on_edit
         self._on_delete = on_delete
 
-        self.configure(command=self._handle_click)
-        self.bind("<Button-3>", self._show_context_menu)
+        self._normal_fg = ctk.ThemeManager.theme["CTkButton"]["fg_color"]
+        self._hover_fg = ctk.ThemeManager.theme["CTkButton"]["hover_color"]
+        self._playing_fg = ("#2ecc71", "#27ae60")
+        self._playing_hover = ("#27ae60", "#1e8449")
+        self.configure(fg_color=self._normal_fg, cursor="hand2")
+
+        self._title = MarqueeLabel(
+            self,
+            text=source.name,
+            font=ctk.CTkFont(size=14, weight="bold"),
+        )
+        self._title.pack(fill="both", expand=True, padx=10, pady=10)
+
+        for widget in (self, self._title, self._title._label):
+            widget.bind("<Button-1>", lambda _e: self._handle_click())
+            widget.bind("<Button-3>", self._show_context_menu)
+            widget.configure(cursor="hand2")
+            widget.bind("<Enter>", self._on_enter, add="+")
+            widget.bind("<Leave>", self._on_leave, add="+")
+
+    def _pointer_inside(self) -> bool:
+        x, y = self.winfo_pointerxy()
+        widget = self.winfo_containing(x, y)
+        current = widget
+        while current is not None:
+            if current == self:
+                return True
+            current = getattr(current, "master", None)
+        return False
 
     def _handle_click(self) -> None:
         self._on_play(self.source)
 
     def _show_context_menu(self, event) -> None:
-        menu = tk.Menu(self, tearoff=0)
-        menu.add_command(label="Edit", command=lambda: self._on_edit(self.source))
-        menu.add_command(label="Delete", command=lambda: self._on_delete(self.source))
-        menu.add_separator()
-        menu.add_command(label="Stop", command=lambda: self._on_play(self.source, stop_only=True))
-        menu.tk_popup(event.x_root, event.y_root)
+        parent = self.winfo_toplevel()
+        SoundContextMenu.show(
+            parent,
+            event.x_root,
+            event.y_root,
+            on_edit=lambda: self._on_edit(self.source),
+            on_delete=lambda: self._on_delete(self.source),
+        )
+
+    def _on_enter(self, _event=None) -> None:
+        if not self._playing:
+            self.configure(fg_color=self._hover_fg)
+
+    def _on_leave(self, _event=None) -> None:
+        if self._pointer_inside():
+            return
+        if not self._playing:
+            self.configure(fg_color=self._normal_fg)
 
     def set_playing(self, playing: bool) -> None:
         self._playing = playing
         if playing:
-            self.configure(fg_color=("#2ecc71", "#27ae60"), hover_color=("#27ae60", "#1e8449"))
+            self.configure(fg_color=self._playing_fg)
         else:
-            self.configure(fg_color=ctk.ThemeManager.theme["CTkButton"]["fg_color"])
-            self.configure(hover_color=ctk.ThemeManager.theme["CTkButton"]["hover_color"])
+            self.configure(fg_color=self._normal_fg)
+
+
+class SettingsDialog(ctk.CTkToplevel):
+    def __init__(self, app: SoundboardApp):
+        super().__init__(app)
+        self.app = app
+        self.title("Settings")
+        self.geometry("520x300")
+        self.resizable(False, False)
+
+        content = ctk.CTkFrame(self)
+        content.pack(fill="both", expand=True, padx=16, pady=(16, 8))
+
+        row1 = ctk.CTkFrame(content, fg_color="transparent")
+        row1.pack(fill="x", pady=(8, 10))
+        ctk.CTkLabel(row1, text="Microphone:", width=90, anchor="w").pack(side="left")
+        self.mic_menu = ctk.CTkOptionMenu(
+            row1,
+            variable=app.mic_var,
+            width=380,
+            command=app._on_mic_changed,
+        )
+        self.mic_menu.pack(side="left", fill="x", expand=True)
+
+        row2 = ctk.CTkFrame(content, fg_color="transparent")
+        row2.pack(fill="x", pady=10)
+        ctk.CTkLabel(row2, text="Output:", width=90, anchor="w").pack(side="left")
+        self.out_menu = ctk.CTkOptionMenu(
+            row2,
+            variable=app.out_var,
+            width=380,
+            command=app._on_output_changed,
+        )
+        self.out_menu.pack(side="left", fill="x", expand=True)
+
+        row_listen = ctk.CTkFrame(content, fg_color="transparent")
+        row_listen.pack(fill="x", pady=10)
+        ctk.CTkLabel(row_listen, text="Listen on:", width=90, anchor="w").pack(side="left")
+        self.listen_menu = ctk.CTkOptionMenu(
+            row_listen,
+            variable=app.listen_var,
+            width=380,
+            command=app._on_listen_changed,
+        )
+        self.listen_menu.pack(side="left", fill="x", expand=True)
+
+        app.mic_menu = self.mic_menu
+        app.out_menu = self.out_menu
+        app.listen_menu = self.listen_menu
+        app._populate_device_menus()
+
+        ctk.CTkButton(self, text="Close", width=120, height=36, command=self._close).pack(pady=(8, 16))
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.after(1, lambda: prepare_modal_dialog(self, app))
+
+    def _close(self) -> None:
+        self.app.mic_menu = None
+        self.app.out_menu = None
+        self.app.listen_menu = None
+        self.grab_release()
+        self.destroy()
 
 
 class AddSoundDialog(ctk.CTkToplevel):
@@ -135,7 +431,6 @@ class AddSoundDialog(ctk.CTkToplevel):
         self.title("Edit Sound" if source else "Add Sound")
         self.geometry("480x490")
         self.resizable(False, False)
-        self.grab_set()
 
         self.result: SoundSource | None = None
         editing = source is not None
@@ -178,12 +473,34 @@ class AddSoundDialog(ctk.CTkToplevel):
         ctk.CTkRadioButton(type_frame, text="Local file", variable=self.type_var, value="file", command=self._on_type_changed).pack(side="left", padx=(0, 16))
         ctk.CTkRadioButton(type_frame, text="YouTube URL", variable=self.type_var, value="youtube", command=self._on_type_changed).pack(side="left")
 
-        ctk.CTkLabel(content, text="Source path or URL").pack(anchor="w", padx=20)
-        source_row = ctk.CTkFrame(content, fg_color="transparent")
-        source_row.pack(fill="x", padx=20, pady=(4, 10))
-        self.source_entry = ctk.CTkEntry(source_row, width=340)
-        self.source_entry.pack(side="left", fill="x", expand=True)
-        ctk.CTkButton(source_row, text="Browse", width=80, height=32, command=self._browse).pack(side="left", padx=(8, 0))
+        self.source_label = ctk.CTkLabel(content, text="Audio file")
+        self.source_label.pack(anchor="w", padx=20)
+
+        self.file_frame = ctk.CTkFrame(content, fg_color="transparent")
+        ctk.CTkButton(
+            self.file_frame,
+            text="Browse",
+            width=440,
+            height=36,
+            command=self._browse,
+        ).pack(fill="x")
+        self.file_path_label = ctk.CTkLabel(
+            self.file_frame,
+            text="No file selected",
+            anchor="w",
+            text_color="gray70",
+            wraplength=420,
+        )
+        self.file_path_label.pack(fill="x", pady=(6, 0))
+        self._file_path = ""
+
+        self.youtube_frame = ctk.CTkFrame(content, fg_color="transparent")
+        self.url_entry = ctk.CTkEntry(
+            self.youtube_frame,
+            width=440,
+            placeholder_text="Paste YouTube URL here",
+        )
+        self.url_entry.pack(fill="x")
 
         self.timestamp_frame = ctk.CTkFrame(content, fg_color="transparent")
 
@@ -212,7 +529,11 @@ class AddSoundDialog(ctk.CTkToplevel):
         if editing and source:
             self.name_entry.insert(0, source.name)
             self.type_var.set(source.source_type.value)
-            self.source_entry.insert(0, source.source)
+            if source.source_type == SourceType.FILE:
+                self._file_path = source.source
+                self.file_path_label.configure(text=source.source)
+            else:
+                self.url_entry.insert(0, source.source)
             self.volume_slider.set(source.volume)
             if source.start_time is not None:
                 self.start_time_entry.insert(0, format_timestamp(source.start_time))
@@ -224,32 +545,50 @@ class AddSoundDialog(ctk.CTkToplevel):
 
         self._on_type_changed()
         self.after(100, self.name_entry.focus)
+        self.after(1, lambda: prepare_modal_dialog(self, parent))
 
     def _on_type_changed(self) -> None:
         if self.type_var.get() == "youtube":
+            self.source_label.configure(text="YouTube URL")
+            self.file_frame.pack_forget()
+            self.youtube_frame.pack(fill="x", padx=20, pady=(4, 10), before=self.volume_label)
             self.timestamp_frame.pack(fill="x", padx=20, pady=(0, 10), before=self.volume_label)
         else:
+            self.source_label.configure(text="Audio file")
+            self.youtube_frame.pack_forget()
+            self.file_frame.pack(fill="x", padx=20, pady=(4, 10), before=self.volume_label)
             self.timestamp_frame.pack_forget()
 
     def _browse(self) -> None:
+        self.grab_release()
         path = filedialog.askopenfilename(
             title="Select audio file",
             filetypes=[
                 ("Audio", "*.mp3 *.wav *.ogg *.flac *.m4a *.aac *.wma"),
                 ("All files", "*.*"),
             ],
+            parent=self,
         )
+        if self.winfo_exists():
+            prepare_modal_dialog(self, self.master)
         if path:
-            self.source_entry.delete(0, "end")
-            self.source_entry.insert(0, path)
+            self._file_path = path
+            self.file_path_label.configure(text=path, text_color=("gray10", "gray90"))
             if not self.name_entry.get().strip():
                 self.name_entry.insert(0, Path(path).stem)
 
     def _save(self) -> None:
         name = self.name_entry.get().strip()
-        source = self.source_entry.get().strip()
+        if self.type_var.get() == "file":
+            source = self._file_path.strip()
+        else:
+            source = self.url_entry.get().strip()
         if not name or not source:
-            messagebox.showwarning("Missing fields", "Name and source are required.", parent=self)
+            messagebox.showwarning(
+                "Missing fields",
+                "Name and a selected file are required." if self.type_var.get() == "file" else "Name and YouTube URL are required.",
+                parent=self,
+            )
             return
 
         start_time: float | None = None
@@ -284,9 +623,9 @@ class SoundboardApp(ctk.CTk):
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
 
-        self.title("Sound Board")
-        self.geometry("680x700")
-        self.minsize(520, 560)
+        self.title("N board")
+        self.geometry("680x580")
+        self.minsize(520, 480)
 
         self.config_data = load_config()
         if not self.config_data.get("sounds"):
@@ -308,6 +647,9 @@ class SoundboardApp(ctk.CTk):
         self.sources: list[SoundSource] = config_to_sources(self.config_data)
         needs_id_save = any(not item.get("id") for item in self.config_data.get("sounds", []))
         self.sound_buttons: dict[str, SoundButton] = {}
+        self._add_sound_btn: ctk.CTkButton | None = None
+        self._grid_columns = 1
+        self._grid_layout_job: str | None = None
 
         saved_mic = self.config_data.get("mic_device")
         saved_out = self.config_data.get("output_device")
@@ -344,7 +686,16 @@ class SoundboardApp(ctk.CTk):
         if self.sources:
             self._last_played_slot_id = self.sources[0].id
 
+        self.mic_var = ctk.StringVar()
+        self.out_var = ctk.StringVar()
+        self.listen_var = ctk.StringVar()
+        self.monitor_var = ctk.BooleanVar(value=self.engine.monitor_enabled)
+        self.mic_menu = None
+        self.out_menu = None
+        self.listen_menu = None
+
         self._build_ui()
+        self._populate_device_menus()
         self._refresh_sound_grid()
         self.after(0, self._start_engine)
         self._hotkey_listener.start()
@@ -357,72 +708,43 @@ class SoundboardApp(ctk.CTk):
 
         ctk.CTkLabel(
             header,
-            text="Sound Board",
+            text="N board",
             font=ctk.CTkFont(size=24, weight="bold"),
         ).pack(side="left")
 
+        btn_frame = ctk.CTkFrame(header, fg_color="transparent")
+        btn_frame.pack(side="right")
+
         ctk.CTkButton(
-            header,
+            btn_frame,
+            text="Settings",
+            width=90,
+            command=self._open_settings,
+        ).pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            btn_frame,
             text="Stop All Sounds",
             width=120,
             fg_color="#c0392b",
             hover_color="#922b21",
             command=self._stop_all,
-        ).pack(side="right")
+        ).pack(side="left")
 
         settings = ctk.CTkFrame(self)
         settings.pack(fill="x", padx=16, pady=8)
 
-        row1 = ctk.CTkFrame(settings, fg_color="transparent")
-        row1.pack(fill="x", padx=12, pady=(12, 6))
-
-        ctk.CTkLabel(row1, text="Microphone:", width=90, anchor="w").pack(side="left")
-        self.mic_var = ctk.StringVar()
-        self.mic_menu = ctk.CTkOptionMenu(row1, variable=self.mic_var, width=420, command=self._on_mic_changed)
-        self.mic_menu.pack(side="left", fill="x", expand=True)
-
-        row2 = ctk.CTkFrame(settings, fg_color="transparent")
-        row2.pack(fill="x", padx=12, pady=6)
-
-        ctk.CTkLabel(row2, text="Output:", width=90, anchor="w").pack(side="left")
-        self.out_var = ctk.StringVar()
-        self.out_menu = ctk.CTkOptionMenu(row2, variable=self.out_var, width=420, command=self._on_output_changed)
-        self.out_menu.pack(side="left", fill="x", expand=True)
-
-        row_listen = ctk.CTkFrame(settings, fg_color="transparent")
-        row_listen.pack(fill="x", padx=12, pady=6)
-
-        ctk.CTkLabel(row_listen, text="Listen on:", width=90, anchor="w").pack(side="left")
-        self.listen_var = ctk.StringVar()
-        self.listen_menu = ctk.CTkOptionMenu(
-            row_listen,
-            variable=self.listen_var,
-            width=300,
-            command=self._on_listen_changed,
-        )
-        self.listen_menu.pack(side="left", fill="x", expand=True, padx=(0, 12))
-
-        self.monitor_var = ctk.BooleanVar(value=self.engine.monitor_enabled)
-        ctk.CTkCheckBox(
-            row_listen,
-            text="Listen locally",
-            variable=self.monitor_var,
-            command=self._on_monitor_toggle,
-        ).pack(side="left")
-
         row_hotkey = ctk.CTkFrame(settings, fg_color="transparent")
-        row_hotkey.pack(fill="x", padx=12, pady=6)
+        row_hotkey.pack(fill="x", padx=12, pady=(12, 6))
 
         ctk.CTkLabel(row_hotkey, text="Play key:", width=90, anchor="w").pack(side="left")
-        self.hotkey_var = ctk.StringVar(value=vk_to_label(self._hotkey_vk))
-        self.hotkey_menu = ctk.CTkOptionMenu(
+        self.hotkey_btn = ctk.CTkButton(
             row_hotkey,
-            variable=self.hotkey_var,
-            values=[label for label, _ in HOTKEY_CHOICES],
-            width=90,
-            command=self._on_hotkey_key_changed,
+            text=vk_to_label(self._hotkey_vk),
+            width=120,
+            command=self._begin_hotkey_capture,
         )
-        self.hotkey_menu.pack(side="left", padx=(0, 16))
+        self.hotkey_btn.pack(side="left", padx=(0, 16))
 
         ctk.CTkLabel(row_hotkey, text="Mode:", anchor="w").pack(side="left")
         self.hotkey_mode_var = ctk.StringVar(value="Hold" if self._hotkey_mode == "hold" else "Press")
@@ -439,7 +761,13 @@ class SoundboardApp(ctk.CTk):
         row3.pack(fill="x", padx=12, pady=(6, 12))
 
         self.mic_mute_var = ctk.BooleanVar(value=False)
-        ctk.CTkCheckBox(row3, text="Mute mic", variable=self.mic_mute_var, command=self._on_mic_mute).pack(side="left", padx=(0, 20))
+        ctk.CTkCheckBox(row3, text="Mute mic", variable=self.mic_mute_var, command=self._on_mic_mute).pack(side="left", padx=(0, 16))
+        ctk.CTkCheckBox(
+            row3,
+            text="Listen locally",
+            variable=self.monitor_var,
+            command=self._on_monitor_toggle,
+        ).pack(side="left", padx=(0, 20))
 
         ctk.CTkLabel(row3, text="Mic").pack(side="left")
         self.mic_gain_slider = ctk.CTkSlider(row3, from_=0, to=2, number_of_steps=40, width=120, command=self._on_mic_gain)
@@ -455,12 +783,6 @@ class SoundboardApp(ctk.CTk):
         self.master_slider = ctk.CTkSlider(row3, from_=0, to=2, number_of_steps=40, width=120, command=self._on_master_volume)
         self.master_slider.set(float(self.config_data.get("master_volume", 1.0)))
         self.master_slider.pack(side="left", padx=8)
-
-        self._populate_device_menus()
-
-        toolbar = ctk.CTkFrame(self, fg_color="transparent")
-        toolbar.pack(fill="x", padx=16, pady=(4, 8))
-        ctk.CTkButton(toolbar, text="+ Add Sound", command=self._add_sound).pack(side="left")
 
         self.player_frame = ctk.CTkFrame(self)
         self.player_frame.pack(fill="x", padx=16, pady=(0, 8))
@@ -505,6 +827,7 @@ class SoundboardApp(ctk.CTk):
 
         self.grid_frame = ctk.CTkScrollableFrame(self, label_text="Sounds")
         self.grid_frame.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        self.grid_frame.bind("<Configure>", self._schedule_sound_grid_layout, add="+")
 
         self.status_label = ctk.CTkLabel(self, text="Starting audio engine...", anchor="w")
         self.status_label.pack(fill="x", padx=16, pady=(0, 12))
@@ -517,7 +840,47 @@ class SoundboardApp(ctk.CTk):
         )
         self.hotkey_hint_label.pack(fill="x", padx=16, pady=(0, 12))
         self._update_hotkey_hint()
+        self.after(30, self._poll_hotkeys)
         self.after(200, self._poll_playback)
+
+    def _poll_hotkeys(self) -> None:
+        for event in self._hotkey_listener.poll():
+            if event == "capture:cancel":
+                self._reset_hotkey_button()
+                continue
+            if event.startswith("capture:"):
+                self._apply_captured_hotkey(int(event.split(":", 1)[1]))
+                continue
+            if event == "press":
+                if self._hotkey_mode == "hold":
+                    self._hotkey_press()
+                else:
+                    self._hotkey_toggle()
+            elif event == "release" and self._hotkey_mode == "hold":
+                self._hotkey_release()
+        interval = 30 if self._hotkey_listener.capturing else 80
+        self.after(interval, self._poll_hotkeys)
+
+    def _reset_hotkey_button(self) -> None:
+        self.hotkey_btn.configure(
+            text=vk_to_label(self._hotkey_vk),
+            fg_color=ctk.ThemeManager.theme["CTkButton"]["fg_color"],
+        )
+
+    def _begin_hotkey_capture(self) -> None:
+        if self._hotkey_listener.capturing:
+            self._hotkey_listener.cancel_capture()
+            self._reset_hotkey_button()
+            return
+        self.hotkey_btn.configure(text="Press a key...", fg_color="#2980b9")
+        self._hotkey_listener.begin_capture()
+
+    def _apply_captured_hotkey(self, vk_code: int) -> None:
+        self._hotkey_vk = vk_code
+        self._hotkey_listener.set_vk_code(vk_code)
+        self._reset_hotkey_button()
+        self._update_hotkey_hint()
+        self.after(0, self._persist_settings)
 
     def _update_hotkey_hint(self) -> None:
         key = vk_to_label(self._hotkey_vk)
@@ -534,12 +897,6 @@ class SoundboardApp(ctk.CTk):
         if self._hotkey_mode == "hold":
             return f"Hold {key} for last sound"
         return f"Press {key} to toggle last sound"
-
-    def _on_hotkey_key_changed(self, label: str) -> None:
-        self._hotkey_vk = label_to_vk(label)
-        self._hotkey_listener.set_vk_code(self._hotkey_vk)
-        self._update_hotkey_hint()
-        self._persist_settings()
 
     def _on_hotkey_mode_changed(self, label: str) -> None:
         self._hotkey_mode = "hold" if label == "Hold" else "press"
@@ -689,15 +1046,6 @@ class SoundboardApp(ctk.CTk):
         self.engine.seek_slot(self._active_slot_id, float(value) / 1000.0)
 
     def _poll_playback(self) -> None:
-        for event in self._hotkey_listener.poll():
-            if event == "press":
-                if self._hotkey_mode == "hold":
-                    self._hotkey_press()
-                else:
-                    self._hotkey_toggle()
-            elif event == "release" and self._hotkey_mode == "hold":
-                self._hotkey_release()
-
         if self._loading_slot_id:
             self.now_playing_label.configure(text=f"Loading: {self._source_name(self._loading_slot_id)}...")
             self._update_transport_button(enabled=False)
@@ -740,10 +1088,6 @@ class SoundboardApp(ctk.CTk):
         out_labels = [f"[{i}] {name}" for i, name in self._output_devices]
         listen_labels = [f"[{i}] {name}" for i, name in self._listen_devices]
 
-        self.mic_menu.configure(values=mic_labels or ["No inputs found"])
-        self.out_menu.configure(values=out_labels or ["No outputs found"])
-        self.listen_menu.configure(values=listen_labels or ["No speakers found"])
-
         mic_idx = self.engine.mic_device
         out_idx = self.engine.output_device
         listen_idx = self.engine.monitor_device
@@ -755,9 +1099,20 @@ class SoundboardApp(ctk.CTk):
             listen_labels[0] if listen_labels else "",
         )
 
+        if self.mic_menu is not None:
+            self.mic_menu.configure(values=mic_labels or ["No inputs found"])
+        if self.out_menu is not None:
+            self.out_menu.configure(values=out_labels or ["No outputs found"])
+        if self.listen_menu is not None:
+            self.listen_menu.configure(values=listen_labels or ["No speakers found"])
+
         self.mic_var.set(mic_label)
         self.out_var.set(out_label)
         self.listen_var.set(listen_label)
+
+    def _open_settings(self) -> None:
+        dialog = SettingsDialog(self)
+        self.wait_window(dialog)
 
     def _device_index_from_label(self, label: str) -> int | None:
         if label.startswith("[") and "]" in label:
@@ -767,29 +1122,49 @@ class SoundboardApp(ctk.CTk):
                 pass
         return None
 
+    def _sound_grid_column_count(self) -> int:
+        self.grid_frame.update_idletasks()
+        width = self.grid_frame.winfo_width()
+        if width <= 1:
+            width = max(self.winfo_width() - 32, BUTTON_SIZE[0] + TILE_PADX)
+        tile_span = BUTTON_SIZE[0] + TILE_PADX
+        return max(1, width // tile_span)
+
+    def _schedule_sound_grid_layout(self, _event=None) -> None:
+        if self._grid_layout_job is not None:
+            self.after_cancel(self._grid_layout_job)
+        self._grid_layout_job = self.after(80, self._layout_sound_grid)
+
+    def _layout_sound_grid(self) -> None:
+        self._grid_layout_job = None
+        if not self.grid_frame.winfo_exists():
+            return
+
+        columns = self._sound_grid_column_count()
+        self._grid_columns = columns
+
+        if self._add_sound_btn is not None and self._add_sound_btn.winfo_exists():
+            self._add_sound_btn.grid(row=0, column=0, padx=8, pady=8)
+
+        for idx, source in enumerate(self.sources):
+            btn = self.sound_buttons.get(source.id)
+            if btn is None or not btn.winfo_exists():
+                continue
+            row, col = divmod(idx + 1, columns)
+            btn.grid(row=row, column=col, padx=8, pady=8)
+
+        for col in range(max(columns, 12)):
+            if col < columns:
+                self.grid_frame.grid_columnconfigure(col, weight=1, uniform="sound_col")
+            else:
+                self.grid_frame.grid_columnconfigure(col, weight=0, uniform="")
+
     def _refresh_sound_grid(self) -> None:
         for widget in self.grid_frame.winfo_children():
             widget.destroy()
         self.sound_buttons.clear()
 
-        for idx, source in enumerate(self.sources):
-            row, col = divmod(idx, COLUMNS)
-            btn = SoundButton(
-                self.grid_frame,
-                source=source,
-                on_play=self._on_sound_play,
-                on_edit=self._edit_sound,
-                on_delete=self._delete_sound,
-            )
-            btn.grid(row=row, column=col, padx=8, pady=8, sticky="nsew")
-            self.sound_buttons[source.id] = btn
-
-        for col in range(COLUMNS):
-            self.grid_frame.grid_columnconfigure(col, weight=1)
-
-        add_row = (len(self.sources) + COLUMNS - 1) // COLUMNS
-        add_col = len(self.sources) % COLUMNS
-        ctk.CTkButton(
+        self._add_sound_btn = ctk.CTkButton(
             self.grid_frame,
             text="+",
             width=BUTTON_SIZE[0],
@@ -798,7 +1173,19 @@ class SoundboardApp(ctk.CTk):
             fg_color="gray30",
             hover_color="gray40",
             command=self._add_sound,
-        ).grid(row=add_row, column=add_col, padx=8, pady=8)
+        )
+
+        for source in self.sources:
+            btn = SoundButton(
+                self.grid_frame,
+                source=source,
+                on_play=self._on_sound_play,
+                on_edit=self._edit_sound,
+                on_delete=self._delete_sound,
+            )
+            self.sound_buttons[source.id] = btn
+
+        self._layout_sound_grid()
 
     def _start_engine(self) -> None:
         try:
@@ -814,6 +1201,9 @@ class SoundboardApp(ctk.CTk):
         self.status_label.configure(text=text)
 
     def _on_sound_play(self, source: SoundSource, stop_only: bool = False) -> None:
+        if not stop_only and self._loading_slot_id == source.id:
+            return
+
         if stop_only or source.id in self.engine.get_active_slots():
             self._play_tokens[source.id] = self._play_tokens.get(source.id, 0) + 1
             self._loading_slot_id = None

@@ -1,4 +1,4 @@
-"""Launch the Sound Board Windows app, or run the original CLI demo."""
+"""Launch the N board Windows app, or run the original CLI demo."""
 
 import sys
 

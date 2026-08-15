@@ -1,4 +1,4 @@
-# Build SoundBoard.exe (no console window, bundled ffmpeg + Tcl/Tk).
+# Build NBoard.exe (no console window, bundled ffmpeg + Tcl/Tk).
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
@@ -43,4 +43,4 @@ if (-not (Test-Path $ffmpegExe)) {
 & $venvPython -m PyInstaller --noconfirm --clean soundboard.spec
 
 Write-Host ""
-Write-Host "Built: dist\SoundBoard.exe"
+Write-Host "Built: dist\NBoard.exe"

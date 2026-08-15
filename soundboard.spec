@@ -1,4 +1,4 @@
-# PyInstaller spec: windowed Sound Board exe (no console).
+# PyInstaller spec: windowed N board exe (no console).
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all
@@ -62,7 +62,7 @@ exe = EXE(
     a.zipfiles,
     a.datas,
     [],
-    name="SoundBoard",
+    name="NBoard",
     debug=False,
     bootloader_ignore_signals=False,
     strip=False,
