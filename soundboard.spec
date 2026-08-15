@@ -20,6 +20,7 @@ def collect_dir_datas(source_dir: Path, dest_name: str) -> list[tuple[str, str]]
 
 ctk_datas, ctk_binaries, ctk_hiddenimports = collect_all("customtkinter")
 sd_datas, sd_binaries, sd_hiddenimports = collect_all("sounddevice")
+sc_datas, sc_binaries, sc_hiddenimports = collect_all("soundcard")
 
 ffmpeg_exe = Path("vendor/ffmpeg/ffmpeg.exe")
 if not ffmpeg_exe.is_file():
@@ -41,9 +42,9 @@ tcltk_datas = collect_dir_datas(tcl_data_dir, "_tcl_data") + collect_dir_datas(
 a = Analysis(
     ["soundboard.py"],
     pathex=[],
-    binaries=ctk_binaries + sd_binaries + ffmpeg_binaries,
-    datas=ctk_datas + sd_datas + tcltk_datas,
-    hiddenimports=ctk_hiddenimports + sd_hiddenimports,
+    binaries=ctk_binaries + sd_binaries + sc_binaries + ffmpeg_binaries,
+    datas=ctk_datas + sd_datas + sc_datas + tcltk_datas,
+    hiddenimports=ctk_hiddenimports + sd_hiddenimports + sc_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import uuid
+import wave
 from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
@@ -22,6 +23,8 @@ CHANNELS = 2
 BLOCK = 1024
 DEFAULT_YT_GAIN = 0.8
 DEFAULT_MIC_GAIN = 1.0
+MAX_RECORD_SECONDS = 120
+RECORD_BLOCK = 1024
 
 
 def _hidden_popen_kwargs() -> dict:
@@ -94,6 +97,17 @@ def format_timestamp(seconds: float | None) -> str:
     if minutes:
         return f"{minutes}:{secs:02d}"
     return str(secs)
+
+
+def save_wav_mono(path: Path, samples: np.ndarray, sample_rate: int = SAMPLE_RATE) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    clipped = np.clip(samples.astype(np.float32), -1.0, 1.0)
+    pcm = (clipped * 32767).astype(np.int16)
+    with wave.open(str(path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm.tobytes())
 
 
 def _wasapi_hostapi_ids() -> set[int]:
@@ -307,6 +321,116 @@ def list_output_devices() -> list[tuple[int, str]]:
     ]
     wasapi = [(i, name) for i, name in devices if _is_wasapi_device(i)]
     return wasapi or devices
+
+
+def _is_loopback_mic_name(name: str) -> bool:
+    lowered = name.lower()
+    if any(skip in lowered for skip in ("microphone", " mic", "array", "cable output")):
+        return False
+    return True
+
+
+def find_loopback_microphone(preferred_output_index: int | None = None):
+    import soundcard as sc
+
+    if preferred_output_index is not None:
+        sd_name = sd.query_devices(preferred_output_index)["name"]
+        try:
+            return sc.get_microphone(sd_name, include_loopback=True)
+        except IndexError:
+            pass
+        for mic in sc.all_microphones(include_loopback=True):
+            if not _is_loopback_mic_name(mic.name):
+                continue
+            if sd_name[:20] in mic.name or mic.name[:20] in sd_name:
+                return mic
+
+    speaker = sc.default_speaker()
+    return sc.get_microphone(speaker.name, include_loopback=True)
+
+
+def _ensure_com_thread() -> bool:
+    if sys.platform != "win32":
+        return False
+    import ctypes
+
+    ole32 = ctypes.OleDLL("ole32")
+    COINIT_MULTITHREADED = 0x2
+    RPC_E_CHANGED_MODE = 0x80010106
+    hr = ole32.CoInitializeEx(None, COINIT_MULTITHREADED)
+    unsigned = hr & 0xFFFFFFFF
+    if unsigned in (0, 1):
+        return True
+    if unsigned == RPC_E_CHANGED_MODE:
+        return False
+    raise RuntimeError(f"CoInitializeEx failed: {unsigned:#010x}")
+
+
+def _release_com_thread(initialized: bool) -> None:
+    if not initialized or sys.platform != "win32":
+        return
+    import ctypes
+
+    ctypes.OleDLL("ole32").CoUninitialize()
+
+
+class SystemAudioRecorder:
+    def __init__(self) -> None:
+        self._thread: threading.Thread | None = None
+        self._stop_event = threading.Event()
+        self._lock = threading.Lock()
+        self._chunks: list[np.ndarray] = []
+        self._error: Exception | None = None
+        self._preferred_output: int | None = None
+
+    def start(self, preferred_output_index: int | None) -> None:
+        self._stop_event.clear()
+        self._error = None
+        self._preferred_output = preferred_output_index
+        with self._lock:
+            self._chunks.clear()
+
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        com_initialized = False
+        try:
+            com_initialized = _ensure_com_thread()
+            loopback = find_loopback_microphone(self._preferred_output)
+            with loopback.recorder(samplerate=SAMPLE_RATE, channels=CHANNELS) as recorder:
+                while not self._stop_event.is_set():
+                    data = recorder.record(numframes=RECORD_BLOCK)
+                    mono = data.mean(axis=1).astype(np.float32)
+                    with self._lock:
+                        total = sum(chunk.shape[0] for chunk in self._chunks)
+                        if total >= MAX_RECORD_SECONDS * SAMPLE_RATE:
+                            self._stop_event.set()
+                            break
+                        remaining = MAX_RECORD_SECONDS * SAMPLE_RATE - total
+                        if mono.shape[0] > remaining:
+                            mono = mono[:remaining]
+                        if mono.size:
+                            self._chunks.append(mono)
+        except Exception as exc:
+            self._error = exc
+            self._stop_event.set()
+        finally:
+            _release_com_thread(com_initialized)
+
+    def stop(self) -> np.ndarray | None:
+        self._stop_event.set()
+        if self._thread is not None:
+            self._thread.join(timeout=3)
+            self._thread = None
+        if self._error is not None:
+            raise RuntimeError(f"System audio capture failed: {self._error}") from self._error
+        with self._lock:
+            chunks = self._chunks
+            self._chunks = []
+        if not chunks:
+            return None
+        return np.concatenate(chunks, axis=0)
 
 
 def resolve_audio_url(source: str, source_type: SourceType) -> tuple[str, str | None]:
@@ -680,6 +804,9 @@ class AudioEngine:
         self._engine_running = False
         self._active_slot: str | None = None
         self.on_slot_finished: Callable[[str], None] | None = None
+        self._recording = False
+        self._record_started_at: float | None = None
+        self._system_recorder: SystemAudioRecorder | None = None
 
     @property
     def is_running(self) -> bool:
@@ -779,6 +906,15 @@ class AudioEngine:
         self._start_monitor()
 
     def stop_engine(self) -> None:
+        if self._recording:
+            self._recording = False
+            self._record_started_at = None
+            if self._system_recorder is not None:
+                try:
+                    self._system_recorder.stop()
+                except Exception:
+                    pass
+                self._system_recorder = None
         self.stop_all()
         self._stop_monitor()
         self._close_streams()
@@ -880,6 +1016,35 @@ class AudioEngine:
     def set_mic_muted(self, muted: bool) -> None:
         self.mic_muted = muted
 
+    def start_recording(self) -> None:
+        if self._recording:
+            return
+        recorder = SystemAudioRecorder()
+        try:
+            recorder.start(self.monitor_device)
+        except Exception as exc:
+            raise RuntimeError(f"Could not start system audio capture: {exc}") from exc
+        self._system_recorder = recorder
+        self._recording = True
+        self._record_started_at = time.monotonic()
+
+    def stop_recording(self) -> np.ndarray | None:
+        self._recording = False
+        self._record_started_at = None
+        recorder = self._system_recorder
+        self._system_recorder = None
+        if recorder is None:
+            return None
+        return recorder.stop()
+
+    def is_recording(self) -> bool:
+        return self._recording
+
+    def recording_duration(self) -> float:
+        if not self._recording or self._record_started_at is None:
+            return 0.0
+        return time.monotonic() - self._record_started_at
+
     def set_monitor_enabled(self, enabled: bool) -> None:
         self.monitor_enabled = enabled
         if not self._engine_running:
@@ -965,6 +1130,11 @@ class AudioEngine:
             mic = indata[:, :1] if indata.shape[1] > 1 else indata
             mic_mix = mic * self.mic_gain
 
+        listen_mix = sound_mix * self.master_volume
+        listen_peak = float(np.max(np.abs(listen_mix))) if listen_mix.size else 0.0
+        if listen_peak > 1.0:
+            listen_mix = listen_mix / listen_peak
+
         mixed = (sound_mix + mic_mix) * self.master_volume
 
         # Limit instead of hard-clipping: scale the block down if it exceeds
@@ -975,9 +1145,5 @@ class AudioEngine:
         outdata[:] = mixed
 
         if self.monitor_enabled and self._monitor_stream is not None:
-            monitor_mix = sound_mix * self.master_volume
-            monitor_peak = float(np.max(np.abs(monitor_mix))) if monitor_mix.size else 0.0
-            if monitor_peak > 1.0:
-                monitor_mix /= monitor_peak
             with self._monitor_lock:
-                self._monitor_queue.append(monitor_mix.copy())
+                self._monitor_queue.append(listen_mix.copy())

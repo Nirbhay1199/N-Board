@@ -4,3 +4,4 @@ build/
 dist/
 vendor/ffmpeg/
 vendor/tcltk/
+driver/

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import sys
 import threading
 import uuid
+from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, messagebox
+from tkinter import filedialog, font as tkfont, messagebox
 
 import customtkinter as ctk
 
@@ -22,15 +24,31 @@ from audio_engine import (
     list_input_devices,
     list_output_devices,
     parse_timestamp,
+    save_wav_mono,
+    SAMPLE_RATE,
 )
 from hotkey_listener import HotkeyListener, vk_to_label
 
-CONFIG_DIR = Path(os.environ.get("APPDATA", ".")) / "SoundBoard"
-CONFIG_PATH = CONFIG_DIR / "config.json"
 BUTTON_SIZE = (140, 80)
 TILE_PADX = 16
-MARQUEE_SPEED_MS = 35
-MARQUEE_SEPARATOR = "   •   "
+
+
+def nboard_dir() -> Path:
+    path = Path.home() / "Downloads" / "NBoard"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def config_path() -> Path:
+    return nboard_dir() / "config.json"
+
+
+def legacy_config_path() -> Path:
+    return Path(os.environ.get("APPDATA", ".")) / "SoundBoard" / "config.json"
+
+
+def recordings_dir() -> Path:
+    return nboard_dir()
 
 
 def format_time(seconds: float) -> str:
@@ -47,20 +65,34 @@ def prepare_modal_dialog(dialog: ctk.CTkToplevel, parent: ctk.CTk) -> None:
     height = max(dialog.winfo_height(), dialog.winfo_reqheight())
     x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
     y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 2)
-    dialog.geometry(f"+{x}+{y}")
+    dialog.geometry(f"{width}x{height}+{x}+{y}")
     dialog.lift(parent)
-    dialog.focus_force()
-    try:
-        dialog.wait_visibility()
-    except Exception:
-        pass
+    dialog.focus_set()
     dialog.grab_set()
 
 
+def safe_recording_filename(name: str) -> str:
+    cleaned = "".join(ch if ch.isalnum() or ch in " -_" else "_" for ch in name).strip()
+    return cleaned or "recording"
+
+
+def _migrate_legacy_config() -> None:
+    target = config_path()
+    legacy = legacy_config_path()
+    if target.exists() or not legacy.exists():
+        return
+    try:
+        shutil.copy2(legacy, target)
+    except OSError:
+        pass
+
+
 def load_config() -> dict:
-    if CONFIG_PATH.exists():
+    _migrate_legacy_config()
+    path = config_path()
+    if path.exists():
         try:
-            with open(CONFIG_PATH, encoding="utf-8") as f:
+            with open(path, encoding="utf-8") as f:
                 return json.load(f)
         except (json.JSONDecodeError, OSError):
             pass
@@ -68,8 +100,8 @@ def load_config() -> dict:
 
 
 def save_config(data: dict) -> None:
-    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+    path = config_path()
+    with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
 
 
@@ -89,6 +121,28 @@ def config_to_sources(config: dict) -> list[SoundSource]:
             )
         )
     return sources
+
+
+def is_managed_recording(path: str) -> bool:
+    try:
+        resolved = Path(path).expanduser().resolve()
+        return recordings_dir().resolve() in resolved.parents
+    except OSError:
+        return False
+
+
+def try_delete_recording_file(source: SoundSource) -> str | None:
+    if source.source_type != SourceType.FILE or not source.source:
+        return None
+    if not is_managed_recording(source.source):
+        return None
+    try:
+        path = Path(source.source).expanduser().resolve()
+        if path.is_file():
+            path.unlink()
+        return None
+    except OSError as exc:
+        return str(exc)
 
 
 def sources_to_config(sources: list[SoundSource], settings: dict) -> dict:
@@ -207,15 +261,12 @@ class SoundContextMenu(ctk.CTkToplevel):
         self._on_delete()
 
 
-class MarqueeLabel(ctk.CTkFrame):
+class TileTitleLabel(ctk.CTkFrame):
     def __init__(self, master, text: str = "", font=None, text_color=None, **kwargs):
         super().__init__(master, fg_color="transparent", **kwargs)
         self._font = font or ctk.CTkFont(size=14, weight="bold")
         self._full_text = text
-        self._after_id: str | None = None
-        self._running = False
-        self._offset = 0
-        self._segment_w = 0
+        self._tk_font = tkfont.Font(family="Segoe UI", size=14, weight="bold")
 
         self._label = ctk.CTkLabel(
             self,
@@ -226,63 +277,47 @@ class MarqueeLabel(ctk.CTkFrame):
         )
         self._label.place(relx=0.5, rely=0.5, anchor="center")
         self.bind("<Configure>", lambda _e: self.after_idle(self._sync), add="+")
+        self.bind("<Map>", lambda _e: self.after_idle(self._sync), add="+")
 
     def set_text(self, text: str) -> None:
         self._full_text = text
-        self._stop()
-        self._label.configure(text=text)
         self.after_idle(self._sync)
 
     def set_text_color(self, color) -> None:
         self._label.configure(text_color=color)
 
-    def _stop(self) -> None:
-        self._running = False
-        if self._after_id is not None:
-            self.after_cancel(self._after_id)
-            self._after_id = None
-        self._offset = 0
+    def refresh(self) -> None:
+        self.after_idle(self._sync)
 
     def _measure(self, text: str) -> int:
-        self._label.configure(text=text)
-        self.update_idletasks()
-        return self._label.winfo_reqwidth()
+        return self._tk_font.measure(text)
+
+    def _truncate(self, text: str, max_width: int) -> str:
+        if self._measure(text) <= max_width:
+            return text
+        ellipsis = "..."
+        if self._measure(ellipsis) >= max_width:
+            return ellipsis
+        lo, hi = 0, len(text)
+        while lo < hi:
+            mid = (lo + hi + 1) // 2
+            candidate = text[:mid].rstrip() + ellipsis
+            if self._measure(candidate) <= max_width:
+                lo = mid
+            else:
+                hi = mid - 1
+        return text[:lo].rstrip() + ellipsis if lo > 0 else ellipsis
 
     def _sync(self) -> None:
         if not self.winfo_exists():
             return
-        self._stop()
         width = self.winfo_width()
         if width <= 1:
+            self.after(150, self._sync)
             return
-
-        text_w = self._measure(self._full_text)
-        if text_w <= width - 4:
-            self._label.configure(text=self._full_text)
-            self._label.place(relx=0.5, rely=0.5, anchor="center")
-            return
-
-        segment = self._full_text + MARQUEE_SEPARATOR
-        self._segment_w = self._measure(segment)
-        if self._segment_w <= 0:
-            return
-
-        repeats = max(3, width // self._segment_w + 2)
-        self._label.configure(text=segment * repeats)
-        self._running = True
-        self._offset = 0
-        self._scroll()
-
-    def _scroll(self) -> None:
-        if not self.winfo_exists() or not self._running or self._segment_w <= 0:
-            return
-        self._label.place(x=-self._offset, rely=0.5, anchor="w")
-        self._offset = (self._offset + 1) % self._segment_w
-        self._after_id = self.after(MARQUEE_SPEED_MS, self._scroll)
-
-    def destroy(self) -> None:
-        self._stop()
-        super().destroy()
+        display = self._truncate(self._full_text, width - 4)
+        self._label.configure(text=display)
+        self._label.place(relx=0.5, rely=0.5, anchor="center")
 
 
 class SoundButton(ctk.CTkFrame):
@@ -309,7 +344,7 @@ class SoundButton(ctk.CTkFrame):
         self._playing_hover = ("#27ae60", "#1e8449")
         self.configure(fg_color=self._normal_fg, cursor="hand2")
 
-        self._title = MarqueeLabel(
+        self._title = TileTitleLabel(
             self,
             text=source.name,
             font=ctk.CTkFont(size=14, weight="bold"),
@@ -322,6 +357,8 @@ class SoundButton(ctk.CTkFrame):
             widget.configure(cursor="hand2")
             widget.bind("<Enter>", self._on_enter, add="+")
             widget.bind("<Leave>", self._on_leave, add="+")
+
+        self._title.refresh()
 
     def _pointer_inside(self) -> bool:
         x, y = self.winfo_pointerxy()
@@ -415,12 +452,59 @@ class SettingsDialog(ctk.CTkToplevel):
 
         ctk.CTkButton(self, text="Close", width=120, height=36, command=self._close).pack(pady=(8, 16))
         self.protocol("WM_DELETE_WINDOW", self._close)
-        self.after(1, lambda: prepare_modal_dialog(self, app))
+        prepare_modal_dialog(self, app)
 
     def _close(self) -> None:
         self.app.mic_menu = None
         self.app.out_menu = None
         self.app.listen_menu = None
+        self.grab_release()
+        self.destroy()
+
+
+class SaveRecordingDialog(ctk.CTkToplevel):
+    def __init__(self, parent, default_name: str, duration_sec: float):
+        super().__init__(parent)
+        self.title("Save Recording")
+        self.geometry("420x220")
+        self.resizable(False, False)
+        self.result: str | None = None
+        self._duration_sec = duration_sec
+
+        content = ctk.CTkFrame(self, fg_color="transparent")
+        content.pack(fill="both", expand=True, padx=20, pady=20)
+
+        ctk.CTkLabel(
+            content,
+            text=f"Recorded {format_time(duration_sec)} of audio",
+            text_color="gray70",
+        ).pack(anchor="w", pady=(0, 12))
+
+        ctk.CTkLabel(content, text="Sound name").pack(anchor="w")
+        self.name_entry = ctk.CTkEntry(content, width=360)
+        self.name_entry.pack(fill="x", pady=(4, 16))
+        self.name_entry.insert(0, default_name)
+
+        btn_row = ctk.CTkFrame(content, fg_color="transparent")
+        btn_row.pack(fill="x")
+        ctk.CTkButton(
+            btn_row,
+            text="Cancel",
+            width=120,
+            fg_color="gray",
+            command=self.destroy,
+        ).pack(side="right", padx=(8, 0))
+        ctk.CTkButton(btn_row, text="Save", width=120, command=self._save).pack(side="right")
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        prepare_modal_dialog(self, parent)
+        self.after(100, self.name_entry.focus)
+
+    def _save(self) -> None:
+        name = self.name_entry.get().strip()
+        if not name:
+            messagebox.showwarning("Missing name", "Enter a name for the recording.", parent=self)
+            return
+        self.result = name
         self.grab_release()
         self.destroy()
 
@@ -544,8 +628,8 @@ class AddSoundDialog(ctk.CTkToplevel):
             self._edit_id = None
 
         self._on_type_changed()
+        prepare_modal_dialog(self, parent)
         self.after(100, self.name_entry.focus)
-        self.after(1, lambda: prepare_modal_dialog(self, parent))
 
     def _on_type_changed(self) -> None:
         if self.type_var.get() == "youtube":
@@ -693,6 +777,7 @@ class SoundboardApp(ctk.CTk):
         self.mic_menu = None
         self.out_menu = None
         self.listen_menu = None
+        self._recording_ui_active = False
 
         self._build_ui()
         self._populate_device_menus()
@@ -715,6 +800,14 @@ class SoundboardApp(ctk.CTk):
         btn_frame = ctk.CTkFrame(header, fg_color="transparent")
         btn_frame.pack(side="right")
 
+        self.record_btn = ctk.CTkButton(
+            btn_frame,
+            text="Record",
+            width=90,
+            command=self._toggle_recording,
+        )
+        self.record_btn.pack(side="left", padx=(0, 8))
+
         ctk.CTkButton(
             btn_frame,
             text="Settings",
@@ -724,7 +817,7 @@ class SoundboardApp(ctk.CTk):
 
         ctk.CTkButton(
             btn_frame,
-            text="Stop All Sounds",
+            text="Stop sound",
             width=120,
             fg_color="#c0392b",
             hover_color="#922b21",
@@ -1046,7 +1139,12 @@ class SoundboardApp(ctk.CTk):
         self.engine.seek_slot(self._active_slot_id, float(value) / 1000.0)
 
     def _poll_playback(self) -> None:
-        if self._loading_slot_id:
+        if self._recording_ui_active:
+            if self.engine.is_recording():
+                self._set_status(f"Recording system audio... {format_time(self.engine.recording_duration())}")
+            else:
+                self._finish_recording()
+        elif self._loading_slot_id:
             self.now_playing_label.configure(text=f"Loading: {self._source_name(self._loading_slot_id)}...")
             self._update_transport_button(enabled=False)
         else:
@@ -1158,6 +1256,9 @@ class SoundboardApp(ctk.CTk):
                 self.grid_frame.grid_columnconfigure(col, weight=1, uniform="sound_col")
             else:
                 self.grid_frame.grid_columnconfigure(col, weight=0, uniform="")
+
+        for btn in self.sound_buttons.values():
+            btn._title.refresh()
 
     def _refresh_sound_grid(self) -> None:
         for widget in self.grid_frame.winfo_children():
@@ -1273,6 +1374,78 @@ class SoundboardApp(ctk.CTk):
         self._set_status("Stopped all sounds — mic still live")
         threading.Thread(target=self.engine.stop_all, daemon=True).start()
 
+    def _toggle_recording(self) -> None:
+        if self.engine.is_recording():
+            self._finish_recording()
+            return
+        try:
+            self.engine.start_recording()
+        except RuntimeError as exc:
+            messagebox.showerror("Record", str(exc), parent=self)
+            return
+        self._recording_ui_active = True
+        self.record_btn.configure(text="Stop", fg_color="#c0392b", hover_color="#922b21")
+        self._set_status("Recording system audio... 0:00")
+
+    def _finish_recording(self) -> None:
+        if not self._recording_ui_active:
+            return
+        self._recording_ui_active = False
+
+        duration = self.engine.recording_duration()
+        try:
+            samples = self.engine.stop_recording()
+        except RuntimeError as exc:
+            messagebox.showerror("Record failed", str(exc), parent=self)
+            self._set_status("Recording failed")
+            return
+        self.record_btn.configure(
+            text="Record",
+            fg_color=ctk.ThemeManager.theme["CTkButton"]["fg_color"],
+            hover_color=ctk.ThemeManager.theme["CTkButton"]["hover_color"],
+        )
+
+        min_samples = int(SAMPLE_RATE * 0.1)
+        if samples is None or samples.size < min_samples:
+            self._set_status("Recording too short — not saved")
+            return
+
+        duration_sec = duration or samples.size / SAMPLE_RATE
+        default_name = f"Recording {datetime.now().strftime('%H-%M-%S')}"
+        dialog = SaveRecordingDialog(self, default_name, duration_sec)
+        self.wait_window(dialog)
+        if not dialog.result:
+            self._set_status("Recording discarded")
+            return
+
+        name = dialog.result
+        base = safe_recording_filename(name)
+        folder = recordings_dir()
+        path = folder / f"{base}.wav"
+        counter = 1
+        while path.exists():
+            path = folder / f"{base}_{counter}.wav"
+            counter += 1
+
+        try:
+            save_wav_mono(path, samples)
+        except OSError as exc:
+            messagebox.showerror("Save failed", str(exc), parent=self)
+            self._set_status("Could not save recording")
+            return
+
+        source = SoundSource(
+            id=str(uuid.uuid4())[:8],
+            name=name,
+            source=str(path),
+            source_type=SourceType.FILE,
+            volume=1.0,
+        )
+        self.sources.insert(0, source)
+        self._persist()
+        self._refresh_sound_grid()
+        self._set_status(f"Saved: {name} → {path}")
+
     def _add_sound(self) -> None:
         dialog = AddSoundDialog(self)
         self.wait_window(dialog)
@@ -1295,9 +1468,15 @@ class SoundboardApp(ctk.CTk):
     def _delete_sound(self, source: SoundSource) -> None:
         if messagebox.askyesno("Delete sound", f"Remove '{source.name}'?"):
             self.engine.stop_slot(source.id)
+            file_error = try_delete_recording_file(source)
             self.sources = [s for s in self.sources if s.id != source.id]
             self._persist()
             self._refresh_sound_grid()
+            if file_error:
+                messagebox.showwarning(
+                    "Delete file",
+                    f"Removed from N board, but the file could not be deleted:\n{file_error}",
+                )
 
     def _restart_engine(self) -> None:
         was_running = self.engine.is_running
@@ -1379,6 +1558,8 @@ class SoundboardApp(ctk.CTk):
 
     def _on_close(self) -> None:
         self._hotkey_listener.stop()
+        if self.engine.is_recording():
+            self.engine.stop_recording()
         self.engine.stop_engine()
         self._persist_settings()
         self.destroy()

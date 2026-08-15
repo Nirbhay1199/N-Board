@@ -44,3 +44,5 @@ if (-not (Test-Path $ffmpegExe)) {
 
 Write-Host ""
 Write-Host "Built: dist\NBoard.exe"
+Write-Host ""
+Write-Host "To create the full installer (N board + VB-Cable), run: .\build-installer.ps1"
