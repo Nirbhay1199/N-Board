@@ -1209,22 +1209,10 @@ class SoundboardApp(QMainWindow):
             self.setWindowIcon(QIcon(str(resource_path("icon.png"))))
 
         self.config_data = load_config()
-        if not self.config_data.get("sounds"):
-            self.config_data = {
-                "sounds": [
-                    {
-                        "id": "demo1",
-                        "name": "Demo Clip",
-                        "source": "https://youtu.be/JGwWNGJdvx8?si=fIrSt23Ug-M6hUi1",
-                        "source_type": "youtube",
-                        "volume": 1.0,
-                    }
-                ],
-                "mic_gain": 1.0,
-                "sound_gain": 0.8,
-                "master_volume": 1.0,
-                "onboarding_complete": False,
-            }
+        sounds = list(self.config_data.get("sounds") or [])
+        cleaned = [item for item in sounds if item.get("id") != "demo1"]
+        if cleaned != sounds:
+            self.config_data["sounds"] = cleaned
             save_config(self.config_data)
 
         self.sources: list[SoundSource] = config_to_sources(self.config_data)
