@@ -10,7 +10,7 @@ def main() -> None:
         URL = "https://youtu.be/JGwWNGJdvx8?si=fIrSt23Ug-M6hUi1"
         engine = AudioEngine()
         engine.start_engine()
-        print("Playing demo YouTube clip mixed with mic. Ctrl+C to stop.")
+        print("Playing demo clip mixed with mic. Ctrl+C to stop.")
         try:
             engine.play_slot("demo", URL, SourceType.YOUTUBE)
             while True:

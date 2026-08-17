@@ -21,6 +21,7 @@ WM_SYSKEYDOWN = 0x0104
 WM_SYSKEYUP = 0x0105
 WM_QUIT = 0x0012
 VK_V = 0x56
+VK_F9 = 0x78
 VK_CONTROL = 0x11
 VK_MENU = 0x12
 VK_LWIN = 0x5B
@@ -45,7 +46,7 @@ for _i in range(1, 13):
 for _digit in "0123456789":
     _register(_digit, ord(_digit))
 
-# Keys that should not be assignable as play keys.
+# Keys that should not be assignable as hotkeys.
 _BLOCKED_VK = {VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN, 0x10}  # Shift
 
 
@@ -90,9 +91,11 @@ def _modifier_keys_down() -> bool:
 class HotkeyListener:
     """Queue-based global key listener. Poll events on the main/UI thread."""
 
-    def __init__(self, vk_code: int = VK_V):
-        self._vk_code = vk_code
-        self._key_held = False
+    def __init__(self, play_vk: int = VK_V, record_vk: int | None = VK_F9):
+        self._play_vk = play_vk
+        self._record_vk = record_vk
+        self._play_held = False
+        self._record_held = False
         self._hook: wintypes.HHOOK | None = None
         self._thread: threading.Thread | None = None
         self._thread_id: int | None = None
@@ -100,12 +103,17 @@ class HotkeyListener:
         self._events: queue.SimpleQueue[str] = queue.SimpleQueue()
         self._proc = LowLevelKeyboardProc(self._hook_proc)
         self._capturing = False
+        self._capture_target = "play"
         self.installed = False
         self.error: str | None = None
 
     @property
     def vk_code(self) -> int:
-        return self._vk_code
+        return self._play_vk
+
+    @property
+    def record_vk_code(self) -> int | None:
+        return self._record_vk
 
     def _hook_proc(self, nCode: int, wParam: wintypes.WPARAM, lParam: wintypes.LPARAM) -> int:
         if nCode >= 0:
@@ -116,26 +124,37 @@ class HotkeyListener:
             if self._capturing and is_down:
                 if kb.vkCode == 0x1B:
                     self._capturing = False
-                    self._events.put("capture:cancel")
+                    self._events.put(f"capture:{self._capture_target}:cancel")
                 elif kb.vkCode not in _BLOCKED_VK and not _modifier_keys_down():
                     self._capturing = False
-                    self._events.put(f"capture:{kb.vkCode}")
-            elif kb.vkCode == self._vk_code and not _modifier_keys_down():
+                    self._events.put(f"capture:{self._capture_target}:{kb.vkCode}")
+            elif kb.vkCode == self._play_vk and not _modifier_keys_down():
                 if is_down:
-                    if not self._key_held:
-                        self._key_held = True
-                        self._events.put("press")
+                    if not self._play_held:
+                        self._play_held = True
+                        self._events.put("play:press")
                 elif wParam in (WM_KEYUP, WM_SYSKEYUP) or is_up:
-                    if self._key_held:
-                        self._key_held = False
-                        self._events.put("release")
+                    if self._play_held:
+                        self._play_held = False
+                        self._events.put("play:release")
+            elif self._record_vk and kb.vkCode == self._record_vk and not _modifier_keys_down():
+                if is_down:
+                    if not self._record_held:
+                        self._record_held = True
+                        self._events.put("record:press")
+                elif wParam in (WM_KEYUP, WM_SYSKEYUP) or is_up:
+                    if self._record_held:
+                        self._record_held = False
+                        self._events.put("record:release")
 
         hook = self._hook if self._hook is not None else wintypes.HHOOK(0)
         return user32.CallNextHookEx(hook, nCode, wParam, lParam)
 
-    def begin_capture(self) -> None:
+    def begin_capture(self, target: str = "play") -> None:
+        self._capture_target = target
         self._capturing = True
-        self._key_held = False
+        self._play_held = False
+        self._record_held = False
         self._clear_events()
 
     def cancel_capture(self) -> None:
@@ -173,8 +192,13 @@ class HotkeyListener:
         return self.installed
 
     def set_vk_code(self, vk_code: int) -> None:
-        self._vk_code = vk_code
-        self._key_held = False
+        self._play_vk = vk_code
+        self._play_held = False
+        self._clear_events()
+
+    def set_record_vk_code(self, vk_code: int | None) -> None:
+        self._record_vk = vk_code
+        self._record_held = False
         self._clear_events()
 
     def _run(self) -> None:

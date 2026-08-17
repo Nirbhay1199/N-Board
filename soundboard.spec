@@ -18,7 +18,7 @@ def collect_dir_datas(source_dir: Path, dest_name: str) -> list[tuple[str, str]]
     return datas
 
 
-ctk_datas, ctk_binaries, ctk_hiddenimports = collect_all("customtkinter")
+pyside_datas, pyside_binaries, pyside_hiddenimports = collect_all("PySide6")
 sd_datas, sd_binaries, sd_hiddenimports = collect_all("sounddevice")
 sc_datas, sc_binaries, sc_hiddenimports = collect_all("soundcard")
 
@@ -28,16 +28,6 @@ if not ffmpeg_exe.is_file():
         "Missing vendor/ffmpeg/ffmpeg.exe — run .\\build.ps1 to download ffmpeg first."
     )
 ffmpeg_binaries = [(str(ffmpeg_exe), "ffmpeg")]
-
-tcl_data_dir = Path("vendor/tcltk/_tcl_data")
-tk_data_dir = Path("vendor/tcltk/_tk_data")
-if not (tcl_data_dir / "init.tcl").is_file() or not (tk_data_dir / "tk.tcl").is_file():
-    raise SystemExit(
-        "Missing vendor/tcltk data — run .\\build.ps1 to prepare Tcl/Tk first."
-    )
-tcltk_datas = collect_dir_datas(tcl_data_dir, "_tcl_data") + collect_dir_datas(
-    tk_data_dir, "_tk_data"
-)
 
 icon_png = Path("resources/icon.png")
 icon_ico = Path("resources/icon.ico")
@@ -53,9 +43,9 @@ resource_datas = [
 a = Analysis(
     ["soundboard.py"],
     pathex=[],
-    binaries=ctk_binaries + sd_binaries + sc_binaries + ffmpeg_binaries,
-    datas=ctk_datas + sd_datas + sc_datas + tcltk_datas + resource_datas,
-    hiddenimports=ctk_hiddenimports + sd_hiddenimports + sc_hiddenimports,
+    binaries=pyside_binaries + sd_binaries + sc_binaries + ffmpeg_binaries,
+    datas=pyside_datas + sd_datas + sc_datas + resource_datas,
+    hiddenimports=pyside_hiddenimports + sd_hiddenimports + sc_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

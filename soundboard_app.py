@@ -10,28 +10,101 @@ import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
-from tkinter import filedialog, font as tkfont, messagebox
 
-import customtkinter as ctk
+from PySide6.QtCore import QEvent, QObject, QPoint, Qt, QTimer, QSize
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QFontDatabase,
+    QFontMetrics,
+    QIcon,
+    QMouseEvent,
+    QPainter,
+    QPainterPath,
+    QPen,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFileDialog,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QPushButton,
+    QRadioButton,
+    QScrollArea,
+    QSizePolicy,
+    QSlider,
+    QStyle,
+    QStyleOptionButton,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+)
 
 from audio_engine import (
+    SAMPLE_RATE,
     AudioEngine,
-    SourceType,
     SoundSource,
+    SourceType,
     find_compatible_devices,
     find_listen_device,
+    find_vb_cable_output,
     format_timestamp,
     list_input_devices,
     list_output_devices,
     parse_timestamp,
+    probe_media_duration,
+    resolve_default_devices,
     save_wav_mono,
-    SAMPLE_RATE,
 )
 from hotkey_listener import HotkeyListener, vk_to_label
 from single_instance import enforce_single_instance
 
-BUTTON_SIZE = (140, 80)
-TILE_PADX = 16
+BUTTON_SIZE = QSize(132, 132)
+TILE_SPACING = 12
+
+THEME = {
+    "bg": "#05070a",
+    "surface": "#0e141b",
+    "surface_alt": "#141c26",
+    "surface_hover": "#1b2734",
+    "border": "#1e3340",
+    "border_bright": "#2e5a68",
+    "ink": "#020304",
+    "text": "#ffffff",
+    "text_muted": "#8aa0b3",
+    "accent": "#00e5ff",
+    "accent_bright": "#7af6ff",
+    "accent_dim": "#067a88",
+    "danger": "#ff2d55",
+    "danger_hover": "#ff5d79",
+    "success": "#00e5ff",
+    "success_dim": "#08343c",
+    "capture": "#00e5ff",
+    "lemon": "#7af6ff",
+    "sky": "#00e5ff",
+    "mint": "#7af6ff",
+}
+
+PAD_COLORS = [
+    "#00e5ff",
+    "#4de8ff",
+    "#00b7d4",
+    "#2ec8e0",
+    "#7af6ff",
+    "#1499b3",
+]
 
 
 def nboard_dir() -> Path:
@@ -58,39 +131,10 @@ def resource_path(name: str) -> Path:
     return Path(__file__).resolve().parent / "resources" / name
 
 
-def set_window_icon(window) -> None:
-    ico = resource_path("icon.ico")
-    png = resource_path("icon.png")
-    try:
-        if sys.platform == "win32" and ico.is_file():
-            window.iconbitmap(default=str(ico))
-            return
-        if png.is_file():
-            from tkinter import PhotoImage
-
-            window.iconphoto(True, PhotoImage(file=str(png)))
-    except Exception:
-        pass
-
-
 def format_time(seconds: float) -> str:
     total = max(0, int(seconds))
     minutes, secs = divmod(total, 60)
     return f"{minutes}:{secs:02d}"
-
-
-def prepare_modal_dialog(dialog: ctk.CTkToplevel, parent: ctk.CTk) -> None:
-    dialog.transient(parent)
-    dialog.update_idletasks()
-    parent.update_idletasks()
-    width = max(dialog.winfo_width(), dialog.winfo_reqwidth())
-    height = max(dialog.winfo_height(), dialog.winfo_reqheight())
-    x = parent.winfo_rootx() + max(0, (parent.winfo_width() - width) // 2)
-    y = parent.winfo_rooty() + max(0, (parent.winfo_height() - height) // 2)
-    dialog.geometry(f"{width}x{height}+{x}+{y}")
-    dialog.lift(parent)
-    dialog.focus_set()
-    dialog.grab_set()
 
 
 def safe_recording_filename(name: str) -> str:
@@ -185,541 +229,857 @@ def sources_to_config(sources: list[SoundSource], settings: dict) -> dict:
     }
 
 
-class SoundContextMenu(ctk.CTkToplevel):
-    _instance: SoundContextMenu | None = None
+class AppFonts:
+    def __init__(self) -> None:
+        self.display = self._pick(["Agency FB", "Impact", "Bahnschrift", "Segoe UI Black"], 40, QFont.Weight.Bold)
+        self.title = self._pick(["Bahnschrift", "Agency FB", "Segoe UI"], 16, QFont.Weight.Bold)
+        self.body = self._pick(["Bahnschrift", "Segoe UI"], 10)
+        self.body_bold = QFont(self.body)
+        self.body_bold.setWeight(QFont.Weight.Bold)
+        self.small = self._pick(["Bahnschrift", "Segoe UI"], 8)
+        self.mono = self._pick(["Consolas", "Lucida Console", "Cascadia Mono"], 10)
+        self.mono_bold = QFont(self.mono)
+        self.mono_bold.setWeight(QFont.Weight.Bold)
+        self.tile = self._pick(["Bahnschrift", "Agency FB", "Segoe UI"], 10, QFont.Weight.Bold)
 
-    @classmethod
-    def show(cls, parent, x: int, y: int, on_edit, on_delete) -> None:
-        if cls._instance is not None:
-            cls._instance.close()
-        cls(parent, x, y, on_edit, on_delete)
+    @staticmethod
+    def _pick(candidates: list[str], size: int, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
+        families = set(QFontDatabase.families())
+        family = next((name for name in candidates if name in families), "Segoe UI")
+        font = QFont(family, size)
+        font.setWeight(weight)
+        return font
 
-    def __init__(self, parent, x: int, y: int, on_edit, on_delete):
+
+class TickCheckBox(QCheckBox):
+    def __init__(self, text: str, parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        if not self.isChecked():
+            return
+        option = QStyleOptionButton()
+        self.initStyleOption(option)
+        box = self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, self)
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor("#061018"), 2.2)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        path = QPainterPath()
+        path.moveTo(box.x() + box.width() * 0.20, box.y() + box.height() * 0.52)
+        path.lineTo(box.x() + box.width() * 0.42, box.y() + box.height() * 0.74)
+        path.lineTo(box.x() + box.width() * 0.80, box.y() + box.height() * 0.26)
+        painter.drawPath(path)
+        painter.end()
+
+
+def build_stylesheet() -> str:
+    t = THEME
+    return f"""
+    QMainWindow, QDialog {{
+        background-color: {t['bg']};
+        color: {t['text']};
+    }}
+    QWidget {{
+        color: {t['text']};
+        font-family: "Bahnschrift", "Segoe UI";
+        font-size: 10pt;
+    }}
+    QFrame#panel, QFrame.panel {{
+        background-color: {t['surface']};
+        border: 1px solid {t['border']};
+        border-radius: 14px;
+    }}
+    QFrame#panelAlt {{
+        background-color: {t['surface_alt']};
+        border: 1px solid {t['accent_dim']};
+        border-radius: 14px;
+    }}
+    QLabel#heroTitle {{
+        color: {t['accent']};
+        letter-spacing: 4px;
+    }}
+    QLabel#sectionTitle {{
+        color: {t['sky']};
+        font-size: 8pt;
+        font-weight: 700;
+        letter-spacing: 3px;
+    }}
+    QLabel#muted {{
+        color: {t['text_muted']};
+    }}
+    QLabel#status {{
+        color: {t['text_muted']};
+        font-family: "Consolas", "Lucida Console";
+        font-size: 9pt;
+    }}
+    QPushButton {{
+        background-color: {t['surface_alt']};
+        border: 1px solid {t['border_bright']};
+        border-radius: 10px;
+        color: {t['text']};
+        padding: 8px 14px;
+        min-height: 22px;
+        font-weight: 700;
+        letter-spacing: 1px;
+    }}
+    QPushButton:hover {{
+        background-color: {t['surface_hover']};
+        border-color: {t['sky']};
+    }}
+    QPushButton:pressed {{
+        background-color: {t['surface']};
+    }}
+    QPushButton:disabled {{
+        color: {t['text_muted']};
+        background-color: {t['surface']};
+        border-color: {t['border']};
+    }}
+    QPushButton#accentBtn {{
+        background-color: #06343a;
+        border: 1px solid {t['accent']};
+        color: {t['accent']};
+        font-weight: 800;
+    }}
+    QPushButton#accentBtn:hover {{
+        background-color: #0a4d56;
+        color: #ffffff;
+    }}
+    QPushButton#dangerBtn {{
+        background-color: #4a101c;
+        border: 1px solid {t['danger']};
+        color: {t['danger']};
+    }}
+    QPushButton#dangerBtn:hover {{
+        background-color: #6a1828;
+        color: #ffffff;
+    }}
+    QPushButton#ghostBtn {{
+        background-color: #0a1218;
+        border: 2px solid {t['accent']};
+        color: {t['accent']};
+        font-size: 11pt;
+        font-weight: 700;
+        border-radius: 18px;
+        letter-spacing: 0px;
+    }}
+    QPushButton#ghostBtn:hover {{
+        border-color: {t['accent_bright']};
+        color: {t['accent_bright']};
+        background-color: #08343c;
+    }}
+    QPushButton#captureBtn {{
+        background-color: #08343a;
+        border: 1px solid {t['capture']};
+        color: {t['capture']};
+    }}
+    QLineEdit, QTextEdit, QComboBox {{
+        background-color: {t['ink']};
+        border: 1px solid {t['border']};
+        border-radius: 8px;
+        color: {t['text']};
+        padding: 8px 10px;
+        selection-background-color: {t['accent_dim']};
+        min-height: 22px;
+    }}
+    QLineEdit:focus, QTextEdit:focus, QComboBox:focus {{
+        border-color: {t['sky']};
+    }}
+    QComboBox::drop-down {{
+        border: none;
+        width: 24px;
+    }}
+    QComboBox QAbstractItemView {{
+        background-color: {t['surface']};
+        border: 1px solid {t['border_bright']};
+        color: {t['text']};
+        selection-background-color: {t['accent_dim']};
+    }}
+    QSlider::groove:horizontal {{
+        background: #1a2a32;
+        border: 1px solid {t['border_bright']};
+        height: 8px;
+        border-radius: 4px;
+    }}
+    QSlider::handle:horizontal {{
+        background: {t['accent']};
+        border: 2px solid {t['ink']};
+        width: 16px;
+        margin: -6px 0;
+        border-radius: 8px;
+    }}
+    QSlider::handle:horizontal:hover {{
+        background: {t['accent_bright']};
+    }}
+    QSlider::sub-page:horizontal {{
+        background: {t['sky']};
+        border-radius: 4px;
+    }}
+    QCheckBox, QRadioButton {{
+        spacing: 8px;
+        color: {t['text']};
+        font-weight: 700;
+    }}
+    QCheckBox::indicator, QRadioButton::indicator {{
+        width: 18px;
+        height: 18px;
+        border: 2px solid {t['border_bright']};
+        background: {t['ink']};
+    }}
+    QCheckBox::indicator {{
+        border-radius: 4px;
+    }}
+    QRadioButton::indicator {{
+        border-radius: 9px;
+    }}
+    QCheckBox::indicator:checked, QRadioButton::indicator:checked {{
+        background: {t['accent']};
+        border-color: {t['accent']};
+    }}
+    QScrollArea {{
+        border: none;
+        background: transparent;
+    }}
+    QScrollArea#padBay,
+    QScrollArea#padBay QWidget {{
+        background: transparent;
+        border: none;
+    }}
+    QScrollBar:vertical {{
+        background: {t['surface']};
+        width: 10px;
+        margin: 4px;
+        border-radius: 5px;
+    }}
+    QScrollBar::handle:vertical {{
+        background: {t['border_bright']};
+        border-radius: 5px;
+        min-height: 24px;
+    }}
+    QScrollBar::handle:vertical:hover {{
+        background: {t['sky']};
+    }}
+    QMenu {{
+        background-color: {t['surface']};
+        border: 1px solid {t['border_bright']};
+        border-radius: 10px;
+        padding: 6px;
+    }}
+    QMenu::item {{
+        padding: 8px 22px 8px 12px;
+        border-radius: 6px;
+        font-weight: 700;
+    }}
+    QMenu::item:selected {{
+        background-color: {t['surface_hover']};
+        color: {t['accent']};
+    }}
+    QDialogButtonBox QPushButton {{
+        min-width: 96px;
+    }}
+    """
+
+
+class ChassisBackdrop(QWidget):
+    """Dark arcade chassis with a pad-grid and scanlines."""
+
+    def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
-        SoundContextMenu._instance = self
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setAttribute(Qt.WidgetAttribute.WA_NoSystemBackground)
+        self.setGeometry(parent.rect())
+        parent.installEventFilter(self)
+        self.lower()
 
-        self._on_edit = on_edit
-        self._on_delete = on_delete
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if watched is self.parent() and event.type() == QEvent.Type.Resize:
+            self.setGeometry(watched.rect())
+            self.update()
+        return super().eventFilter(watched, event)
 
-        self.overrideredirect(True)
-        self.attributes("-topmost", True)
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = self.rect()
+        painter.fillRect(rect, QColor(THEME["bg"]))
 
-        if sys.platform == "win32":
-            self.configure(fg_color="#010101")
-            self.wm_attributes("-transparentcolor", "#010101")
-        else:
-            self.configure(fg_color="transparent")
+        painter.setPen(QPen(QColor(44, 53, 72, 90), 1))
+        step = 28
+        for x in range(0, rect.width(), step):
+            painter.drawLine(x, 0, x, rect.height())
+        for y in range(0, rect.height(), step):
+            painter.drawLine(0, y, rect.width(), y)
 
-        panel = ctk.CTkFrame(self, corner_radius=12, border_width=1)
-        panel.pack()
+        painter.setPen(QPen(QColor(0, 229, 255, 18), 1))
+        for y in range(0, rect.height(), 4):
+            painter.drawLine(0, y, rect.width(), y)
 
-        ctk.CTkButton(
-            panel,
-            text="Edit",
-            width=130,
-            height=32,
-            corner_radius=6,
-            anchor="w",
-            command=self._choose_edit,
-        ).pack(padx=4, pady=(4, 2))
-
-        ctk.CTkButton(
-            panel,
-            text="Delete",
-            width=130,
-            height=32,
-            corner_radius=6,
-            anchor="w",
-            fg_color="#c0392b",
-            hover_color="#922b21",
-            command=self._choose_delete,
-        ).pack(padx=4, pady=(2, 4))
-
-        self.update_idletasks()
-        self.geometry(f"+{x}+{y}")
-        self.after(10, self._bind_dismiss)
-
-    def _bind_dismiss(self) -> None:
-        self.bind_all("<Button-1>", self._dismiss_on_click, add="+")
-        self.bind_all("<Button-3>", self._dismiss_on_click, add="+")
-        self.bind("<Escape>", lambda _e: self.close(), add="+")
-
-    def _click_targets_menu_button(self, widget) -> bool:
-        current = widget
-        while current is not None and current != self:
-            if isinstance(current, ctk.CTkButton):
-                parent = current.master
-                while parent is not None:
-                    if parent == self:
-                        return True
-                    parent = getattr(parent, "master", None)
-            current = getattr(current, "master", None)
-        return False
-
-    def _dismiss_on_click(self, event) -> None:
-        if not self.winfo_exists():
-            return
-        if self._click_targets_menu_button(event.widget):
-            return
-        self.close()
-
-    def close(self) -> None:
-        try:
-            self.unbind_all("<Button-1>")
-            self.unbind_all("<Button-3>")
-        except Exception:
-            pass
-        if SoundContextMenu._instance is self:
-            SoundContextMenu._instance = None
-        if self.winfo_exists():
-            self.destroy()
-
-    def _choose_edit(self) -> None:
-        self.close()
-        self._on_edit()
-
-    def _choose_delete(self) -> None:
-        self.close()
-        self._on_delete()
+        glow = QColor(0, 229, 255, 36)
+        painter.setPen(QPen(glow, 2))
+        inset = 10
+        painter.drawRoundedRect(rect.adjusted(inset, inset, -inset, -inset), 18, 18)
+        painter.end()
 
 
-class TileTitleLabel(ctk.CTkFrame):
-    def __init__(self, master, text: str = "", font=None, text_color=None, **kwargs):
-        super().__init__(master, fg_color="transparent", **kwargs)
-        self._font = font or ctk.CTkFont(size=14, weight="bold")
-        self._full_text = text
-        self._tk_font = tkfont.Font(family="Segoe UI", size=14, weight="bold")
-
-        self._label = ctk.CTkLabel(
-            self,
-            text=text,
-            font=self._font,
-            fg_color="transparent",
-            text_color=text_color,
-        )
-        self._label.place(relx=0.5, rely=0.5, anchor="center")
-        self.bind("<Configure>", lambda _e: self.after_idle(self._sync), add="+")
-        self.bind("<Map>", lambda _e: self.after_idle(self._sync), add="+")
-
-    def set_text(self, text: str) -> None:
-        self._full_text = text
-        self.after_idle(self._sync)
-
-    def set_text_color(self, color) -> None:
-        self._label.configure(text_color=color)
-
-    def refresh(self) -> None:
-        self.after_idle(self._sync)
-
-    def _measure(self, text: str) -> int:
-        return self._tk_font.measure(text)
-
-    def _truncate(self, text: str, max_width: int) -> str:
-        if self._measure(text) <= max_width:
-            return text
-        ellipsis = "..."
-        if self._measure(ellipsis) >= max_width:
-            return ellipsis
-        lo, hi = 0, len(text)
-        while lo < hi:
-            mid = (lo + hi + 1) // 2
-            candidate = text[:mid].rstrip() + ellipsis
-            if self._measure(candidate) <= max_width:
-                lo = mid
-            else:
-                hi = mid - 1
-        return text[:lo].rstrip() + ellipsis if lo > 0 else ellipsis
-
-    def _sync(self) -> None:
-        if not self.winfo_exists():
-            return
-        width = self.winfo_width()
-        if width <= 1:
-            self.after(150, self._sync)
-            return
-        display = self._truncate(self._full_text, width - 4)
-        self._label.configure(text=display)
-        self._label.place(relx=0.5, rely=0.5, anchor="center")
-
-
-class SoundButton(ctk.CTkFrame):
-    def __init__(self, master, source: SoundSource, on_play, on_edit, on_delete, **kwargs):
-        super().__init__(
-            master,
-            width=BUTTON_SIZE[0],
-            height=BUTTON_SIZE[1],
-            corner_radius=6,
-            **kwargs,
-        )
-        self.grid_propagate(False)
-        self.pack_propagate(False)
-
+class SoundTile(QFrame):
+    def __init__(
+        self,
+        source: SoundSource,
+        fonts: AppFonts,
+        on_play,
+        on_edit,
+        on_delete,
+        parent: QWidget | None = None,
+        pad_index: int = 0,
+    ) -> None:
+        super().__init__(parent)
         self.source = source
-        self._playing = False
         self._on_play = on_play
         self._on_edit = on_edit
         self._on_delete = on_delete
+        self._playing = False
+        self._hover = False
+        self._pad_index = pad_index
+        self._neon = PAD_COLORS[pad_index % len(PAD_COLORS)]
+        self.setFixedSize(BUTTON_SIZE)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setObjectName("soundTile")
 
-        self._normal_fg = ctk.ThemeManager.theme["CTkButton"]["fg_color"]
-        self._hover_fg = ctk.ThemeManager.theme["CTkButton"]["hover_color"]
-        self._playing_fg = ("#2ecc71", "#27ae60")
-        self._playing_hover = ("#27ae60", "#1e8449")
-        self.configure(fg_color=self._normal_fg, cursor="hand2")
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(16)
+        shadow.setOffset(0, 5)
+        shadow.setColor(QColor(0, 0, 0, 160))
+        self.setGraphicsEffect(shadow)
+        self._shadow = shadow
 
-        self._title = TileTitleLabel(
-            self,
-            text=source.name,
-            font=ctk.CTkFont(size=14, weight="bold"),
-        )
-        self._title.pack(fill="both", expand=True, padx=10, pady=10)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(2)
 
-        for widget in (self, self._title, self._title._label):
-            widget.bind("<Button-1>", lambda _e: self._handle_click())
-            widget.bind("<Button-3>", self._show_context_menu)
-            widget.configure(cursor="hand2")
-            widget.bind("<Enter>", self._on_enter, add="+")
-            widget.bind("<Leave>", self._on_leave, add="+")
+        meta = QHBoxLayout()
+        self._indicator = QLabel("●")
+        self._indicator.setFont(fonts.mono)
+        self._pad_label = QLabel(f"P{pad_index + 1:02d}")
+        self._pad_label.setFont(fonts.mono)
+        self._pad_label.setStyleSheet(f"color: {THEME['text_muted']}; background: transparent;")
+        meta.addWidget(self._indicator)
+        meta.addStretch()
+        meta.addWidget(self._pad_label)
+        layout.addLayout(meta)
 
-        self._title.refresh()
+        layout.addStretch()
+        self._title = QLabel(source.name)
+        self._title.setFont(fonts.tile)
+        self._title.setWordWrap(True)
+        self._title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self._title)
+        layout.addStretch()
 
-    def _pointer_inside(self) -> bool:
-        x, y = self.winfo_pointerxy()
-        widget = self.winfo_containing(x, y)
-        current = widget
-        while current is not None:
-            if current == self:
-                return True
-            current = getattr(current, "master", None)
-        return False
+        self._kind = QLabel("")
+        self._kind.setFont(fonts.small)
+        self._kind.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._kind.setStyleSheet(f"color: {THEME['text_muted']}; background: transparent;")
+        layout.addWidget(self._kind)
 
-    def _handle_click(self) -> None:
-        self._on_play(self.source)
+        self._refresh_title()
+        self._refresh_kind()
+        self._apply_style()
 
-    def _show_context_menu(self, event) -> None:
-        parent = self.winfo_toplevel()
-        SoundContextMenu.show(
-            parent,
-            event.x_root,
-            event.y_root,
-            on_edit=lambda: self._on_edit(self.source),
-            on_delete=lambda: self._on_delete(self.source),
-        )
+    def sizeHint(self) -> QSize:
+        return BUTTON_SIZE
 
-    def _on_enter(self, _event=None) -> None:
-        if not self._playing:
-            self.configure(fg_color=self._hover_fg)
+    def _refresh_title(self) -> None:
+        metrics = QFontMetrics(self._title.font())
+        elided = metrics.elidedText(self.source.name, Qt.TextElideMode.ElideRight, self.width() - 20)
+        self._title.setText(elided)
 
-    def _on_leave(self, _event=None) -> None:
-        if self._pointer_inside():
-            return
-        if not self._playing:
-            self.configure(fg_color=self._normal_fg)
+    def _refresh_kind(self) -> None:
+        if self.source.source_type == SourceType.FILE:
+            caption = Path(self.source.source).name or self.source.source
+        else:
+            caption = self.source.source
+        metrics = QFontMetrics(self._kind.font())
+        elided = metrics.elidedText(caption, Qt.TextElideMode.ElideMiddle, max(40, self.width() - 20))
+        self._kind.setText(elided)
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        self._refresh_title()
+        self._refresh_kind()
 
     def set_playing(self, playing: bool) -> None:
         self._playing = playing
-        if playing:
-            self.configure(fg_color=self._playing_fg)
+        self._apply_style()
+
+    def _apply_style(self) -> None:
+        neon = self._neon
+        if self._playing:
+            bg = "#08343c"
+            text = "#ffffff"
+            led = THEME["accent"]
+            glow = QColor(THEME["accent"])
+            glow.setAlpha(140)
+            self._shadow.setBlurRadius(24)
+            self._shadow.setColor(glow)
+        elif self._hover:
+            bg = "#0a1218"
+            text = "#ffffff"
+            led = neon
+            self._shadow.setBlurRadius(20)
+            glow = QColor(neon)
+            glow.setAlpha(90)
+            self._shadow.setColor(glow)
         else:
-            self.configure(fg_color=self._normal_fg)
+            bg = "#0a1218"
+            text = "#ffffff"
+            led = neon
+            self._shadow.setBlurRadius(14)
+            self._shadow.setColor(QColor(0, 0, 0, 160))
+
+        self._indicator.setStyleSheet(f"color: {led}; background: transparent; font-size: 11pt;")
+        self._title.setStyleSheet(f"background: transparent; color: {text};")
+        self._pad_label.setStyleSheet(f"color: {text if self._playing else THEME['text_muted']}; background: transparent;")
+        self._kind.setStyleSheet(
+            f"color: {THEME['accent'] if self._playing else THEME['text_muted']}; background: transparent;"
+        )
+        self.setStyleSheet(
+            f"""
+            QFrame#soundTile {{
+                background-color: {bg};
+                border: 2px solid {THEME['accent'] if self._playing else neon};
+                border-radius: 18px;
+            }}
+            """
+        )
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self._apply_style()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self._apply_style()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._on_play(self.source)
+        super().mousePressEvent(event)
+
+    def contextMenuEvent(self, event) -> None:  # noqa: N802
+        menu = QMenu(self)
+        edit_action = menu.addAction("Edit")
+        delete_action = menu.addAction("Delete")
+        chosen = menu.exec(event.globalPos())
+        if chosen == edit_action:
+            self._on_edit(self.source)
+        elif chosen == delete_action:
+            self._on_delete(self.source)
 
 
-class SettingsDialog(ctk.CTkToplevel):
-    def __init__(self, app: SoundboardApp):
+class PlusMark(QWidget):
+    def __init__(self, color: str, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._color = color
+        self.setFixedHeight(72)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def set_color(self, color: str) -> None:
+        self._color = color
+        self.update()
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(self._color), 7)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        painter.setPen(pen)
+        cx = self.width() / 2
+        cy = self.height() / 2
+        arm = 22
+        painter.drawLine(QPoint(int(cx - arm), int(cy)), QPoint(int(cx + arm), int(cy)))
+        painter.drawLine(QPoint(int(cx), int(cy - arm)), QPoint(int(cx), int(cy + arm)))
+        painter.end()
+
+
+class AddSoundTile(QFrame):
+    def __init__(self, fonts: AppFonts, on_add, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._on_add = on_add
+        self._hover = False
+        self._neon = THEME["accent"]
+        self.setFixedSize(BUTTON_SIZE)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setObjectName("soundTile")
+
+        shadow = QGraphicsDropShadowEffect(self)
+        shadow.setBlurRadius(16)
+        shadow.setOffset(0, 5)
+        shadow.setColor(QColor(0, 0, 0, 160))
+        self.setGraphicsEffect(shadow)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(10, 8, 10, 12)
+        layout.setSpacing(0)
+        layout.addStretch()
+        self._plus = PlusMark(self._neon)
+        layout.addWidget(self._plus)
+        caption = QLabel("Add sound")
+        caption.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        caption.setFont(fonts.tile)
+        caption.setStyleSheet(f"color: {self._neon}; background: transparent;")
+        self._caption = caption
+        layout.addWidget(caption)
+        layout.addStretch()
+        self._apply_style()
+
+    def sizeHint(self) -> QSize:
+        return BUTTON_SIZE
+
+    def _apply_style(self) -> None:
+        neon = THEME["accent_bright"] if self._hover else self._neon
+        bg = "#08343c" if self._hover else "#0a1218"
+        self._plus.set_color(neon)
+        self._caption.setStyleSheet(f"color: {neon}; background: transparent;")
+        self.setStyleSheet(
+            f"""
+            QFrame#soundTile {{
+                background-color: {bg};
+                border: 2px solid {neon};
+                border-radius: 18px;
+            }}
+            """
+        )
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hover = True
+        self._apply_style()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hover = False
+        self._apply_style()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._on_add()
+        super().mousePressEvent(event)
+
+
+class SettingsDialog(QDialog):
+    def __init__(self, app: "SoundboardApp") -> None:
         super().__init__(app)
         self.app = app
-        self.title("Settings")
-        self.geometry("520x300")
-        self.resizable(False, False)
+        self.setWindowTitle("Settings")
+        self.setModal(True)
+        self.setMinimumWidth(560)
 
-        content = ctk.CTkFrame(self)
-        content.pack(fill="both", expand=True, padx=16, pady=(16, 8))
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(16)
 
-        row1 = ctk.CTkFrame(content, fg_color="transparent")
-        row1.pack(fill="x", pady=(8, 10))
-        ctk.CTkLabel(row1, text="Microphone:", width=90, anchor="w").pack(side="left")
-        self.mic_menu = ctk.CTkOptionMenu(
-            row1,
-            variable=app.mic_var,
-            width=380,
-            command=app._on_mic_changed,
-        )
-        self.mic_menu.pack(side="left", fill="x", expand=True)
+        title = QLabel("AUDIO I/O")
+        title.setObjectName("sectionTitle")
+        layout.addWidget(title)
 
-        row2 = ctk.CTkFrame(content, fg_color="transparent")
-        row2.pack(fill="x", pady=10)
-        ctk.CTkLabel(row2, text="Output:", width=90, anchor="w").pack(side="left")
-        self.out_menu = ctk.CTkOptionMenu(
-            row2,
-            variable=app.out_var,
-            width=380,
-            command=app._on_output_changed,
-        )
-        self.out_menu.pack(side="left", fill="x", expand=True)
+        panel = QFrame()
+        panel.setObjectName("panel")
+        panel_layout = QVBoxLayout(panel)
+        panel_layout.setContentsMargins(18, 18, 18, 18)
+        panel_layout.setSpacing(14)
 
-        row_listen = ctk.CTkFrame(content, fg_color="transparent")
-        row_listen.pack(fill="x", pady=10)
-        ctk.CTkLabel(row_listen, text="Listen on:", width=90, anchor="w").pack(side="left")
-        self.listen_menu = ctk.CTkOptionMenu(
-            row_listen,
-            variable=app.listen_var,
-            width=380,
-            command=app._on_listen_changed,
-        )
-        self.listen_menu.pack(side="left", fill="x", expand=True)
+        def add_row(label_text: str, combo: QComboBox) -> None:
+            row = QHBoxLayout()
+            label = QLabel(label_text)
+            label.setFixedWidth(92)
+            row.addWidget(label)
+            row.addWidget(combo, stretch=1)
+            panel_layout.addLayout(row)
+
+        self.mic_menu = QComboBox()
+        self.out_menu = QComboBox()
+        self.listen_menu = QComboBox()
+        add_row("Microphone", self.mic_menu)
+        add_row("Output", self.out_menu)
+        add_row("Listen on", self.listen_menu)
 
         app.mic_menu = self.mic_menu
         app.out_menu = self.out_menu
         app.listen_menu = self.listen_menu
         app._populate_device_menus()
 
-        ctk.CTkButton(self, text="Close", width=120, height=36, command=self._close).pack(pady=(8, 16))
-        self.protocol("WM_DELETE_WINDOW", self._close)
-        prepare_modal_dialog(self, app)
+        self.mic_menu.currentTextChanged.connect(app._on_mic_changed)
+        self.out_menu.currentTextChanged.connect(app._on_output_changed)
+        self.listen_menu.currentTextChanged.connect(app._on_listen_changed)
+
+        layout.addWidget(panel)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self._close)
+        buttons.accepted.connect(self._close)
+        close_btn = buttons.button(QDialogButtonBox.StandardButton.Close)
+        if close_btn:
+            close_btn.setText("Close")
+        layout.addWidget(buttons)
 
     def _close(self) -> None:
         self.app.mic_menu = None
         self.app.out_menu = None
         self.app.listen_menu = None
-        self.grab_release()
-        self.destroy()
+        self.reject()
 
 
-class SaveRecordingDialog(ctk.CTkToplevel):
-    def __init__(self, parent, default_name: str, duration_sec: float):
+class SaveRecordingDialog(QDialog):
+    def __init__(self, parent: QWidget, default_name: str, duration_sec: float) -> None:
         super().__init__(parent)
-        self.title("Save Recording")
-        self.geometry("420x220")
-        self.resizable(False, False)
-        self.result: str | None = None
-        self._duration_sec = duration_sec
+        self.setWindowTitle("Save Recording")
+        self.setModal(True)
+        self.result_name: str | None = None
+        self.setMinimumWidth(440)
 
-        content = ctk.CTkFrame(self, fg_color="transparent")
-        content.pack(fill="both", expand=True, padx=20, pady=20)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(14)
 
-        ctk.CTkLabel(
-            content,
-            text=f"Recorded {format_time(duration_sec)} of audio",
-            text_color="gray70",
-        ).pack(anchor="w", pady=(0, 12))
+        subtitle = QLabel(f"Recorded {format_time(duration_sec)} of audio")
+        subtitle.setObjectName("muted")
+        layout.addWidget(subtitle)
 
-        ctk.CTkLabel(content, text="Sound name").pack(anchor="w")
-        self.name_entry = ctk.CTkEntry(content, width=360)
-        self.name_entry.pack(fill="x", pady=(4, 16))
-        self.name_entry.insert(0, default_name)
+        layout.addWidget(QLabel("Sound name"))
+        self.name_entry = QLineEdit(default_name)
+        layout.addWidget(self.name_entry)
 
-        btn_row = ctk.CTkFrame(content, fg_color="transparent")
-        btn_row.pack(fill="x")
-        ctk.CTkButton(
-            btn_row,
-            text="Cancel",
-            width=120,
-            fg_color="gray",
-            command=self.destroy,
-        ).pack(side="right", padx=(8, 0))
-        ctk.CTkButton(btn_row, text="Save", width=120, command=self._save).pack(side="right")
-        self.protocol("WM_DELETE_WINDOW", self.destroy)
-        prepare_modal_dialog(self, parent)
-        self.after(100, self.name_entry.focus)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
+        )
+        save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
+        if save_btn:
+            save_btn.setObjectName("accentBtn")
+            save_btn.setStyleSheet(build_stylesheet())
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+        QTimer.singleShot(100, self.name_entry.setFocus)
 
     def _save(self) -> None:
-        name = self.name_entry.get().strip()
+        name = self.name_entry.text().strip()
         if not name:
-            messagebox.showwarning("Missing name", "Enter a name for the recording.", parent=self)
+            QMessageBox.warning(self, "Missing name", "Enter a name for the recording.")
             return
-        self.result = name
-        self.grab_release()
-        self.destroy()
+        self.result_name = name
+        self.accept()
 
 
-class AddSoundDialog(ctk.CTkToplevel):
-    def __init__(self, parent, source: SoundSource | None = None):
+class AddSoundDialog(QDialog):
+    def __init__(self, parent: QWidget, source: SoundSource | None = None) -> None:
         super().__init__(parent)
-        self.title("Edit Sound" if source else "Add Sound")
-        self.geometry("480x490")
-        self.resizable(False, False)
-
-        self.result: SoundSource | None = None
         editing = source is not None
+        self.setWindowTitle('Edit Sound' if editing else 'Add Sound')
+        self.setModal(True)
+        self.result: SoundSource | None = None
+        self._file_path = ''
+        self._edit_id = source.id if editing and source else None
+        self._keep_volume = source.volume if editing and source else 1.0
+        self.setMinimumWidth(500)
 
-        btn_row = ctk.CTkFrame(self, fg_color="transparent", height=56)
-        btn_row.pack(side="bottom", fill="x", pady=(0, 20))
-        btn_row.pack_propagate(False)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 24, 24, 24)
+        layout.setSpacing(12)
 
-        ctk.CTkButton(
-            btn_row,
-            text="Cancel",
-            width=120,
-            height=40,
-            corner_radius=10,
-            font=ctk.CTkFont(size=14, weight="bold"),
-            fg_color="gray",
-            command=self.destroy,
-        ).place(relx=0.5, rely=0.5, anchor="e", x=-8)
-        ctk.CTkButton(
-            btn_row,
-            text="Save",
-            width=120,
-            height=40,
-            corner_radius=10,
-            font=ctk.CTkFont(size=14, weight="bold"),
-            command=self._save,
-        ).place(relx=0.5, rely=0.5, anchor="w", x=8)
+        layout.addWidget(QLabel('Name'))
+        self.name_entry = QLineEdit()
+        layout.addWidget(self.name_entry)
 
-        content = ctk.CTkFrame(self, fg_color="transparent")
-        content.pack(fill="both", expand=True)
+        self.file_radio = QRadioButton('Local file')
+        self.youtube_radio = QRadioButton('Video URL')
+        self.type_group = QButtonGroup(self)
+        self.type_group.addButton(self.file_radio, 0)
+        self.type_group.addButton(self.youtube_radio, 1)
 
-        ctk.CTkLabel(content, text="Name").pack(anchor="w", padx=20, pady=(20, 0))
-        self.name_entry = ctk.CTkEntry(content, width=440)
-        self.name_entry.pack(padx=20, pady=(4, 10))
+        layout.addWidget(QLabel('Source type'))
+        if editing:
+            type_text = 'Video URL' if source and source.source_type == SourceType.YOUTUBE else 'Local file'
+            type_display = QLabel(type_text)
+            type_display.setObjectName('muted')
+            layout.addWidget(type_display)
+        else:
+            type_row = QHBoxLayout()
+            type_row.addWidget(self.file_radio)
+            type_row.addWidget(self.youtube_radio)
+            type_row.addStretch()
+            layout.addLayout(type_row)
 
-        ctk.CTkLabel(content, text="Source type").pack(anchor="w", padx=20)
-        self.type_var = ctk.StringVar(value="file")
-        type_frame = ctk.CTkFrame(content, fg_color="transparent")
-        type_frame.pack(anchor="w", padx=20, pady=(4, 10))
-        ctk.CTkRadioButton(type_frame, text="Local file", variable=self.type_var, value="file", command=self._on_type_changed).pack(side="left", padx=(0, 16))
-        ctk.CTkRadioButton(type_frame, text="YouTube URL", variable=self.type_var, value="youtube", command=self._on_type_changed).pack(side="left")
+        self.source_label = QLabel('Audio file')
+        layout.addWidget(self.source_label)
 
-        self.source_label = ctk.CTkLabel(content, text="Audio file")
-        self.source_label.pack(anchor="w", padx=20)
+        self.file_frame = QWidget()
+        file_layout = QVBoxLayout(self.file_frame)
+        file_layout.setContentsMargins(0, 0, 0, 0)
+        self.file_path_label = QLabel('No file selected')
+        self.file_path_label.setObjectName('muted')
+        self.file_path_label.setWordWrap(True)
+        if not editing:
+            browse_btn = QPushButton('Browse audio file...')
+            browse_btn.clicked.connect(self._browse)
+            file_layout.addWidget(browse_btn)
+        file_layout.addWidget(self.file_path_label)
 
-        self.file_frame = ctk.CTkFrame(content, fg_color="transparent")
-        ctk.CTkButton(
-            self.file_frame,
-            text="Browse",
-            width=440,
-            height=36,
-            command=self._browse,
-        ).pack(fill="x")
-        self.file_path_label = ctk.CTkLabel(
-            self.file_frame,
-            text="No file selected",
-            anchor="w",
-            text_color="gray70",
-            wraplength=420,
+        self.youtube_frame = QWidget()
+        youtube_layout = QVBoxLayout(self.youtube_frame)
+        youtube_layout.setContentsMargins(0, 0, 0, 0)
+        self.url_entry = QLineEdit()
+        self.url_entry.setPlaceholderText('Paste video URL here')
+        if editing:
+            self.url_entry.setReadOnly(True)
+        else:
+            self.url_entry.editingFinished.connect(self._probe_from_url)
+        youtube_layout.addWidget(self.url_entry)
+
+        self.content_stack = QWidget()
+        self.content_layout = QVBoxLayout(self.content_stack)
+        self.content_layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.content_stack)
+
+        self.timestamp_frame = QWidget()
+        ts_layout = QVBoxLayout(self.timestamp_frame)
+        ts_layout.setContentsMargins(0, 0, 0, 0)
+        ts_layout.addWidget(QLabel('Play from (optional)'))
+        self.start_time_entry = QLineEdit()
+        self.start_time_entry.setPlaceholderText('e.g. 1:30 or 90')
+        ts_layout.addWidget(self.start_time_entry)
+        ts_layout.addWidget(QLabel('Play until (optional)'))
+        self.end_time_entry = QLineEdit()
+        self.end_time_entry.setPlaceholderText('e.g. 2:00 or 120')
+        ts_layout.addWidget(self.end_time_entry)
+        layout.addWidget(self.timestamp_frame)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel
         )
-        self.file_path_label.pack(fill="x", pady=(6, 0))
-        self._file_path = ""
-
-        self.youtube_frame = ctk.CTkFrame(content, fg_color="transparent")
-        self.url_entry = ctk.CTkEntry(
-            self.youtube_frame,
-            width=440,
-            placeholder_text="Paste YouTube URL here",
-        )
-        self.url_entry.pack(fill="x")
-
-        self.timestamp_frame = ctk.CTkFrame(content, fg_color="transparent")
-
-        ctk.CTkLabel(self.timestamp_frame, text="Clip start (optional)").pack(anchor="w")
-        self.start_time_entry = ctk.CTkEntry(
-            self.timestamp_frame,
-            width=440,
-            placeholder_text="e.g. 1:30 or 90",
-        )
-        self.start_time_entry.pack(fill="x", pady=(4, 8))
-
-        ctk.CTkLabel(self.timestamp_frame, text="Clip end (optional)").pack(anchor="w")
-        self.end_time_entry = ctk.CTkEntry(
-            self.timestamp_frame,
-            width=440,
-            placeholder_text="e.g. 2:00 or 120",
-        )
-        self.end_time_entry.pack(fill="x", pady=(4, 0))
-
-        self.volume_label = ctk.CTkLabel(content, text="Volume")
-        self.volume_label.pack(anchor="w", padx=20)
-        self.volume_slider = ctk.CTkSlider(content, from_=0, to=2, number_of_steps=40, width=440)
-        self.volume_slider.set(1.0)
-        self.volume_slider.pack(padx=20, pady=(4, 10))
+        save_btn = buttons.button(QDialogButtonBox.StandardButton.Save)
+        if save_btn:
+            save_btn.setObjectName('accentBtn')
+            save_btn.setStyleSheet(build_stylesheet())
+        buttons.accepted.connect(self._save)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
 
         if editing and source:
-            self.name_entry.insert(0, source.name)
-            self.type_var.set(source.source_type.value)
+            self.name_entry.setText(source.name)
             if source.source_type == SourceType.FILE:
+                self.file_radio.setChecked(True)
                 self._file_path = source.source
-                self.file_path_label.configure(text=source.source)
+                self.file_path_label.setText(source.source)
             else:
-                self.url_entry.insert(0, source.source)
-            self.volume_slider.set(source.volume)
+                self.youtube_radio.setChecked(True)
+                self.url_entry.setText(source.source)
             if source.start_time is not None:
-                self.start_time_entry.insert(0, format_timestamp(source.start_time))
+                self.start_time_entry.setText(format_timestamp(source.start_time))
             if source.end_time is not None:
-                self.end_time_entry.insert(0, format_timestamp(source.end_time))
-            self._edit_id = source.id
+                self.end_time_entry.setText(format_timestamp(source.end_time))
+            if not self.start_time_entry.text().strip() or not self.end_time_entry.text().strip():
+                self._probe_timestamps(source.source, source.source_type, force=False)
         else:
-            self._edit_id = None
+            self.file_radio.setChecked(True)
 
+        self.file_radio.toggled.connect(self._on_type_changed)
+        self.youtube_radio.toggled.connect(self._on_type_changed)
+        self._editing = editing
         self._on_type_changed()
-        prepare_modal_dialog(self, parent)
-        self.after(100, self.name_entry.focus)
+        QTimer.singleShot(100, self.name_entry.setFocus)
+
+    def _clear_content(self) -> None:
+        while self.content_layout.count():
+            item = self.content_layout.takeAt(0)
+            widget = item.widget()
+            if widget:
+                widget.setParent(None)
 
     def _on_type_changed(self) -> None:
-        if self.type_var.get() == "youtube":
-            self.source_label.configure(text="YouTube URL")
-            self.file_frame.pack_forget()
-            self.youtube_frame.pack(fill="x", padx=20, pady=(4, 10), before=self.volume_label)
-            self.timestamp_frame.pack(fill="x", padx=20, pady=(0, 10), before=self.volume_label)
+        self._clear_content()
+        if self.youtube_radio.isChecked():
+            self.source_label.setText('Video URL')
+            self.content_layout.addWidget(self.youtube_frame)
         else:
-            self.source_label.configure(text="Audio file")
-            self.youtube_frame.pack_forget()
-            self.file_frame.pack(fill="x", padx=20, pady=(4, 10), before=self.volume_label)
-            self.timestamp_frame.pack_forget()
+            self.source_label.setText('Location' if self._editing else 'Audio file')
+            self.content_layout.addWidget(self.file_frame)
 
     def _browse(self) -> None:
-        self.grab_release()
-        path = filedialog.askopenfilename(
-            title="Select audio file",
-            filetypes=[
-                ("Audio", "*.mp3 *.wav *.ogg *.flac *.m4a *.aac *.wma"),
-                ("All files", "*.*"),
-            ],
-            parent=self,
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            'Select audio file',
+            '',
+            'Audio (*.mp3 *.wav *.ogg *.flac *.m4a *.aac *.wma);;All files (*.*)',
         )
-        if self.winfo_exists():
-            prepare_modal_dialog(self, self.master)
         if path:
             self._file_path = path
-            self.file_path_label.configure(text=path, text_color=("gray10", "gray90"))
-            if not self.name_entry.get().strip():
-                self.name_entry.insert(0, Path(path).stem)
+            self.file_path_label.setText(path)
+            if not self.name_entry.text().strip():
+                self.name_entry.setText(Path(path).stem)
+            self._probe_timestamps(path, SourceType.FILE, force=True)
+
+    def _probe_from_url(self) -> None:
+        url = self.url_entry.text().strip()
+        if url:
+            self._probe_timestamps(url, SourceType.YOUTUBE, force=True)
+
+    def _probe_timestamps(self, source: str, source_type: SourceType, *, force: bool) -> None:
+        def work() -> None:
+            duration = probe_media_duration(source, source_type)
+            QTimer.singleShot(0, self, lambda: self._apply_probed_duration(duration, force))
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _apply_probed_duration(self, duration: float | None, force: bool) -> None:
+        if duration is None or duration <= 0:
+            return
+        if force or not self.start_time_entry.text().strip():
+            self.start_time_entry.setText("0:00")
+        if force or not self.end_time_entry.text().strip():
+            self.end_time_entry.setText(format_time(duration))
 
     def _save(self) -> None:
-        name = self.name_entry.get().strip()
-        if self.type_var.get() == "file":
+        name = self.name_entry.text().strip()
+        if self.file_radio.isChecked():
             source = self._file_path.strip()
         else:
-            source = self.url_entry.get().strip()
+            source = self.url_entry.text().strip()
         if not name or not source:
-            messagebox.showwarning(
-                "Missing fields",
-                "Name and a selected file are required." if self.type_var.get() == "file" else "Name and YouTube URL are required.",
-                parent=self,
+            msg = (
+                'Name and a selected file are required.'
+                if self.file_radio.isChecked()
+                else 'Name and video URL are required.'
             )
+            QMessageBox.warning(self, 'Missing fields', msg)
             return
 
-        start_time: float | None = None
-        end_time: float | None = None
-        if self.type_var.get() == "youtube":
-            try:
-                start_time = parse_timestamp(self.start_time_entry.get())
-                end_time = parse_timestamp(self.end_time_entry.get())
-            except ValueError as exc:
-                messagebox.showwarning("Invalid timestamp", str(exc), parent=self)
-                return
-            if start_time is not None and end_time is not None and end_time <= start_time:
-                messagebox.showwarning("Invalid timestamp", "End time must be after start time.", parent=self)
-                return
+        try:
+            start_time = parse_timestamp(self.start_time_entry.text())
+            end_time = parse_timestamp(self.end_time_entry.text())
+        except ValueError as exc:
+            QMessageBox.warning(self, 'Invalid timestamp', str(exc))
+            return
+        if start_time is not None and end_time is not None and end_time <= start_time:
+            QMessageBox.warning(self, 'Invalid timestamp', 'End time must be after start time.')
+            return
 
         self.result = SoundSource(
             id=self._edit_id or str(uuid.uuid4())[:8],
             name=name,
             source=source,
-            source_type=SourceType(self.type_var.get()),
-            volume=float(self.volume_slider.get()),
+            source_type=SourceType.YOUTUBE if self.youtube_radio.isChecked() else SourceType.FILE,
+            volume=self._keep_volume,
             start_time=start_time,
             end_time=end_time,
         )
-        self.destroy()
+        self.accept()
 
 
 ONBOARDING_PAGES: list[tuple[str, str]] = [
@@ -741,13 +1101,13 @@ ONBOARDING_PAGES: list[tuple[str, str]] = [
     ),
     (
         "Play sounds",
-        "Click the + tile to add a local file or YouTube clip.\n\n"
+        "Click the + tile to add a local file or video URL.\n\n"
         "Click a sound tile to play it. Right-click a tile to edit or delete.\n\n"
         "Use Stop sound to stop playback. Only one clip plays at a time.",
     ),
     (
         "Record system audio",
-        "Click Record to capture what is playing on your PC — YouTube, Meet, "
+        "Click Record to capture what is playing on your PC — a browser, Meet, "
         "Spotify, and more.\n\n"
         "Click Stop, name the clip, and it is saved to Downloads\\NBoard and "
         "added to your sound list.",
@@ -756,6 +1116,7 @@ ONBOARDING_PAGES: list[tuple[str, str]] = [
         "Controls and hotkeys",
         "• Listen locally — hear soundboard clips on your speakers (not your mic)\n"
         "• Play key — global hotkey to play or pause the last sound\n"
+        "• Record key — global hotkey to start or stop recording\n"
         "• Mic / Sounds / Master — volume sliders for each source\n"
         "• Mute mic — mute your microphone in the mix",
     ),
@@ -767,70 +1128,54 @@ ONBOARDING_PAGES: list[tuple[str, str]] = [
 ]
 
 
-class OnboardingDialog(ctk.CTkToplevel):
-    def __init__(self, parent: ctk.CTk):
+class OnboardingDialog(QDialog):
+    def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
-        self.title("Welcome to N board")
-        self.geometry("560x460")
-        self.resizable(False, False)
+        self.setWindowTitle("Welcome to N board")
+        self.setModal(True)
         self.completed = False
         self._page = 0
+        self.setMinimumSize(580, 480)
 
-        self.title_label = ctk.CTkLabel(
-            self,
-            text="",
-            font=ctk.CTkFont(size=22, weight="bold"),
-            anchor="w",
-        )
-        self.title_label.pack(fill="x", padx=24, pady=(24, 8))
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(28, 28, 28, 28)
+        layout.setSpacing(12)
 
-        self.progress_label = ctk.CTkLabel(
-            self,
-            text="",
-            text_color="gray70",
-            anchor="w",
-        )
-        self.progress_label.pack(fill="x", padx=24, pady=(0, 8))
+        self.title_label = QLabel()
+        self.title_label.setFont(parent.fonts.title if hasattr(parent, "fonts") else QFont("Segoe UI", 18))
+        layout.addWidget(self.title_label)
 
-        self.body = ctk.CTkTextbox(self, height=240, wrap="word", activate_scrollbars=True)
-        self.body.pack(fill="both", expand=True, padx=24, pady=(0, 16))
-        self.body.configure(state="disabled")
+        self.progress_label = QLabel()
+        self.progress_label.setObjectName("muted")
+        layout.addWidget(self.progress_label)
 
-        footer = ctk.CTkFrame(self, fg_color="transparent")
-        footer.pack(fill="x", padx=24, pady=(0, 24))
+        self.body = QTextEdit()
+        self.body.setReadOnly(True)
+        self.body.setMinimumHeight(260)
+        layout.addWidget(self.body)
 
-        self.back_btn = ctk.CTkButton(
-            footer,
-            text="Back",
-            width=100,
-            fg_color="gray",
-            command=self._back,
-        )
-        self.back_btn.pack(side="left")
+        footer = QHBoxLayout()
+        self.back_btn = QPushButton("Back")
+        self.back_btn.clicked.connect(self._back)
+        self.next_btn = QPushButton("Next")
+        self.next_btn.setObjectName("accentBtn")
+        self.next_btn.setStyleSheet(build_stylesheet())
+        self.next_btn.clicked.connect(self._next)
+        footer.addWidget(self.back_btn)
+        footer.addStretch()
+        footer.addWidget(self.next_btn)
+        layout.addLayout(footer)
 
-        self.next_btn = ctk.CTkButton(
-            footer,
-            text="Next",
-            width=120,
-            command=self._next,
-        )
-        self.next_btn.pack(side="right")
-
-        self.protocol("WM_DELETE_WINDOW", self._skip)
         self._render_page()
-        prepare_modal_dialog(self, parent)
 
     def _render_page(self) -> None:
         title, body = ONBOARDING_PAGES[self._page]
         total = len(ONBOARDING_PAGES)
-        self.title_label.configure(text=title)
-        self.progress_label.configure(text=f"Step {self._page + 1} of {total}")
-        self.body.configure(state="normal")
-        self.body.delete("1.0", "end")
-        self.body.insert("1.0", body)
-        self.body.configure(state="disabled")
-        self.back_btn.configure(state="normal" if self._page > 0 else "disabled")
-        self.next_btn.configure(text="Get started" if self._page == total - 1 else "Next")
+        self.title_label.setText(title)
+        self.progress_label.setText(f"Step {self._page + 1} of {total}")
+        self.body.setPlainText(body)
+        self.back_btn.setEnabled(self._page > 0)
+        self.next_btn.setText("Get started" if self._page == total - 1 else "Next")
 
     def _back(self) -> None:
         if self._page > 0:
@@ -844,26 +1189,24 @@ class OnboardingDialog(ctk.CTkToplevel):
             return
         self._finish()
 
-    def _skip(self) -> None:
-        self._finish()
-
     def _finish(self) -> None:
         self.completed = True
-        self.grab_release()
-        self.destroy()
+        self.accept()
 
 
-class SoundboardApp(ctk.CTk):
-    def __init__(self):
+class SoundboardApp(QMainWindow):
+    def __init__(self) -> None:
         super().__init__()
+        self.fonts = AppFonts()
+        self.setWindowTitle("N board")
+        self.setMinimumSize(620, 560)
+        self.resize(780, 680)
 
-        ctk.set_appearance_mode("dark")
-        ctk.set_default_color_theme("blue")
-
-        self.title("N board")
-        set_window_icon(self)
-        self.geometry("680x580")
-        self.minsize(520, 480)
+        icon_path = resource_path("icon.ico")
+        if icon_path.is_file():
+            self.setWindowIcon(QIcon(str(icon_path)))
+        elif resource_path("icon.png").is_file():
+            self.setWindowIcon(QIcon(str(resource_path("icon.png"))))
 
         self.config_data = load_config()
         if not self.config_data.get("sounds"):
@@ -883,17 +1226,20 @@ class SoundboardApp(ctk.CTk):
                 "onboarding_complete": False,
             }
             save_config(self.config_data)
+
         self.sources: list[SoundSource] = config_to_sources(self.config_data)
         needs_id_save = any(not item.get("id") for item in self.config_data.get("sounds", []))
-        self.sound_buttons: dict[str, SoundButton] = {}
-        self._add_sound_btn: ctk.CTkButton | None = None
+        self.sound_buttons: dict[str, SoundTile] = {}
+        self._add_sound_btn: AddSoundTile | None = None
         self._grid_columns = 1
-        self._grid_layout_job: str | None = None
 
         saved_mic = self.config_data.get("mic_device")
         saved_out = self.config_data.get("output_device")
         saved_listen = self.config_data.get("listen_device")
         monitor_enabled = bool(self.config_data.get("monitor_enabled", False))
+
+        if saved_mic is None or saved_out is None:
+            saved_mic, saved_out, saved_listen = resolve_default_devices()
 
         self.engine = AudioEngine(
             output_device=saved_out,
@@ -904,16 +1250,17 @@ class SoundboardApp(ctk.CTk):
             monitor_device=saved_listen or find_listen_device(exclude=saved_out),
             monitor_enabled=monitor_enabled,
         )
-        if needs_id_save or self.engine.mic_device != saved_mic or self.engine.output_device != saved_out:
-            self._persist_settings()
-        self.engine.on_slot_finished = lambda sid: self.after(
-            0, lambda s=sid: self._set_button_playing(s, False)
-        )
         self._hotkey_vk = int(self.config_data.get("hotkey_vk", 0x56))
+        self._record_hotkey_vk = int(self.config_data.get("record_hotkey_vk", 0x78))
         self._hotkey_mode = self.config_data.get("hotkey_mode", "hold")
         if self._hotkey_mode not in ("hold", "press"):
             self._hotkey_mode = "hold"
+        if needs_id_save or self.engine.mic_device != saved_mic or self.engine.output_device != saved_out:
+            self._persist_settings()
 
+        self.engine.on_slot_finished = lambda sid: QTimer.singleShot(
+            0, self, lambda s=sid: self._set_button_playing(s, False)
+        )
         self._play_tokens: dict[str, int] = {}
         self._active_slot_id: str | None = None
         self._last_played_slot_id: str | None = None
@@ -921,240 +1268,400 @@ class SoundboardApp(ctk.CTk):
         self._updating_seek = False
         self._hotkey_hold = False
         self._hotkey_loading = False
-        self._hotkey_listener = HotkeyListener(vk_code=self._hotkey_vk)
+        self._hotkey_listener = HotkeyListener(
+            play_vk=self._hotkey_vk,
+            record_vk=self._record_hotkey_vk,
+        )
         if self.sources:
             self._last_played_slot_id = self.sources[0].id
 
-        self.mic_var = ctk.StringVar()
-        self.out_var = ctk.StringVar()
-        self.listen_var = ctk.StringVar()
-        self.monitor_var = ctk.BooleanVar(value=self.engine.monitor_enabled)
-        self.mic_menu = None
-        self.out_menu = None
-        self.listen_menu = None
+        self.mic_menu: QComboBox | None = None
+        self.out_menu: QComboBox | None = None
+        self.listen_menu: QComboBox | None = None
         self._recording_ui_active = False
+        self._updating_device_menus = False
 
         self._build_ui()
         self._populate_device_menus()
         self._refresh_sound_grid()
-        self.after(0, self._start_engine)
+
+        QTimer.singleShot(500, self._start_engine)
         self._hotkey_listener.start()
 
-        self.protocol("WM_DELETE_WINDOW", self._on_close)
-        self.after(100, self._maybe_show_onboarding)
+        QTimer.singleShot(100, self._maybe_show_onboarding)
+
+        self._hotkey_timer = QTimer(self)
+        self._hotkey_timer.timeout.connect(self._poll_hotkeys)
+        self._hotkey_timer.start(30)
+
+        self._playback_timer = QTimer(self)
+        self._playback_timer.timeout.connect(self._poll_playback)
+        self._playback_timer.start(200)
 
     def _maybe_show_onboarding(self) -> None:
         if self.config_data.get("onboarding_complete"):
             return
         dialog = OnboardingDialog(self)
-        self.wait_window(dialog)
+        dialog.exec()
         if dialog.completed:
             self.config_data["onboarding_complete"] = True
             self._persist_settings()
+        if not self.engine.is_running:
+            self._start_engine()
 
     def _build_ui(self) -> None:
-        header = ctk.CTkFrame(self, fg_color="transparent")
-        header.pack(fill="x", padx=16, pady=(16, 8))
+        central = QWidget()
+        self.setCentralWidget(central)
+        root = QVBoxLayout(central)
+        root.setContentsMargins(20, 18, 20, 16)
+        root.setSpacing(14)
 
-        ctk.CTkLabel(
-            header,
-            text="N board",
-            font=ctk.CTkFont(size=24, weight="bold"),
-        ).pack(side="left")
+        self._chassis = ChassisBackdrop(central)
 
-        btn_frame = ctk.CTkFrame(header, fg_color="transparent")
-        btn_frame.pack(side="right")
-
-        self.record_btn = ctk.CTkButton(
-            btn_frame,
-            text="Record",
-            width=90,
-            command=self._toggle_recording,
+        header = QHBoxLayout()
+        header.setSpacing(10)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(16)
+        hero = QLabel()
+        hero.setObjectName("heroTitle")
+        hero.setFont(self.fonts.display)
+        hero.setTextFormat(Qt.TextFormat.RichText)
+        hero.setText(
+            '<span style="color:#00e5ff; font-size:40pt;">N</span>'
+            '<span style="color:#ffffff; font-size:40pt;">BOARD</span>'
         )
-        self.record_btn.pack(side="left", padx=(0, 8))
+        tagline = QLabel("HIT A PAD. DROP THE CLIP.")
+        tagline.setObjectName("muted")
+        tagline.setFont(self.fonts.body)
+        title_row.addWidget(hero)
+        title_row.addWidget(tagline, alignment=Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch()
+        header.addLayout(title_row, stretch=1)
 
-        ctk.CTkButton(
-            btn_frame,
-            text="Settings",
-            width=90,
-            command=self._open_settings,
-        ).pack(side="left", padx=(0, 8))
+        self._header_btns = QHBoxLayout()
+        self._header_btns.setSpacing(8)
+        self.record_btn = QPushButton("REC")
+        self.record_btn.setObjectName("accentBtn")
+        self.record_btn.clicked.connect(self._toggle_recording)
+        settings_btn = QPushButton("Settings")
+        settings_btn.clicked.connect(self._open_settings)
+        stop_btn = QPushButton("STOP")
+        stop_btn.setObjectName("dangerBtn")
+        stop_btn.clicked.connect(self._stop_all)
+        self._header_btns.addWidget(self.record_btn)
+        self._header_btns.addWidget(settings_btn)
+        self._header_btns.addWidget(stop_btn)
+        header.addLayout(self._header_btns)
+        root.addLayout(header)
 
-        ctk.CTkButton(
-            btn_frame,
-            text="Stop sound",
-            width=120,
-            fg_color="#c0392b",
-            hover_color="#922b21",
-            command=self._stop_all,
-        ).pack(side="left")
+        controls_panel = QFrame()
+        controls_panel.setObjectName("panel")
+        controls_layout = QVBoxLayout(controls_panel)
+        controls_layout.setContentsMargins(16, 10, 16, 10)
+        controls_layout.setSpacing(8)
 
-        settings = ctk.CTkFrame(self)
-        settings.pack(fill="x", padx=16, pady=8)
+        section = QLabel("CONTROLS")
+        section.setObjectName("sectionTitle")
+        controls_layout.addWidget(section)
 
-        row_hotkey = ctk.CTkFrame(settings, fg_color="transparent")
-        row_hotkey.pack(fill="x", padx=12, pady=(12, 6))
+        columns = QHBoxLayout()
+        columns.setSpacing(24)
+        columns.setContentsMargins(0, 0, 0, 0)
 
-        ctk.CTkLabel(row_hotkey, text="Play key:", width=90, anchor="w").pack(side="left")
-        self.hotkey_btn = ctk.CTkButton(
-            row_hotkey,
-            text=vk_to_label(self._hotkey_vk),
-            width=120,
-            command=self._begin_hotkey_capture,
+        left = QVBoxLayout()
+        left.setSpacing(8)
+
+        hotkey_row = QHBoxLayout()
+        hotkey_row.setSpacing(8)
+        hotkey_row.addWidget(self._field_label("Play key"))
+        self.hotkey_btn = QPushButton(vk_to_label(self._hotkey_vk))
+        self.hotkey_btn.setMinimumWidth(72)
+        self.hotkey_btn.setMaximumWidth(110)
+        self.hotkey_btn.clicked.connect(self._begin_hotkey_capture)
+        hotkey_row.addWidget(self.hotkey_btn)
+        hotkey_row.addWidget(self._field_label("Mode"))
+        self.hotkey_mode_menu = QComboBox()
+        self.hotkey_mode_menu.addItems(["Hold", "Press"])
+        self.hotkey_mode_menu.setCurrentText("Hold" if self._hotkey_mode == "hold" else "Press")
+        self.hotkey_mode_menu.setMinimumWidth(72)
+        self.hotkey_mode_menu.setMaximumWidth(110)
+        self.hotkey_mode_menu.currentTextChanged.connect(self._on_hotkey_mode_changed)
+        hotkey_row.addWidget(self.hotkey_mode_menu)
+        hotkey_row.addStretch()
+        left.addLayout(hotkey_row)
+
+        record_hotkey_row = QHBoxLayout()
+        record_hotkey_row.setSpacing(8)
+        record_hotkey_row.addWidget(self._field_label("Record key"))
+        self.record_hotkey_btn = QPushButton(vk_to_label(self._record_hotkey_vk))
+        self.record_hotkey_btn.setMinimumWidth(72)
+        self.record_hotkey_btn.setMaximumWidth(110)
+        self.record_hotkey_btn.clicked.connect(self._begin_record_hotkey_capture)
+        record_hotkey_row.addWidget(self.record_hotkey_btn)
+        hint = QLabel("Press to start or stop recording")
+        hint.setObjectName("muted")
+        hint.setWordWrap(True)
+        record_hotkey_row.addWidget(hint, stretch=1)
+        left.addLayout(record_hotkey_row)
+        left.addStretch()
+
+        self.mic_mute_cb = TickCheckBox("Mute mic")
+        self.mic_mute_cb.toggled.connect(self._on_mic_mute)
+        self.monitor_cb = TickCheckBox("Listen locally")
+        self.monitor_cb.setChecked(self.engine.monitor_enabled)
+        self.monitor_cb.toggled.connect(self._on_monitor_toggle)
+        check_width = max(self.mic_mute_cb.sizeHint().width(), self.monitor_cb.sizeHint().width())
+        self.mic_mute_cb.setFixedWidth(check_width)
+        self.monitor_cb.setFixedWidth(check_width)
+        master_pad = QWidget()
+        master_pad.setFixedWidth(check_width)
+
+        right = QVBoxLayout()
+        right.setSpacing(8)
+        self._fader_mic, self.mic_gain_slider = self._make_fader(
+            "Mic",
+            float(self.config_data.get("mic_gain", 1.0)),
+            self._on_mic_gain,
+            extra=self.mic_mute_cb,
         )
-        self.hotkey_btn.pack(side="left", padx=(0, 16))
-
-        ctk.CTkLabel(row_hotkey, text="Mode:", anchor="w").pack(side="left")
-        self.hotkey_mode_var = ctk.StringVar(value="Hold" if self._hotkey_mode == "hold" else "Press")
-        self.hotkey_mode_menu = ctk.CTkOptionMenu(
-            row_hotkey,
-            variable=self.hotkey_mode_var,
-            values=["Hold", "Press"],
-            width=120,
-            command=self._on_hotkey_mode_changed,
+        self._fader_sounds, self.sound_gain_slider = self._make_fader(
+            "Sounds",
+            float(self.config_data.get("sound_gain", 0.8)),
+            self._on_sound_gain,
+            extra=self.monitor_cb,
         )
-        self.hotkey_mode_menu.pack(side="left")
-
-        row3 = ctk.CTkFrame(settings, fg_color="transparent")
-        row3.pack(fill="x", padx=12, pady=(6, 12))
-
-        self.mic_mute_var = ctk.BooleanVar(value=False)
-        ctk.CTkCheckBox(row3, text="Mute mic", variable=self.mic_mute_var, command=self._on_mic_mute).pack(side="left", padx=(0, 16))
-        ctk.CTkCheckBox(
-            row3,
-            text="Listen locally",
-            variable=self.monitor_var,
-            command=self._on_monitor_toggle,
-        ).pack(side="left", padx=(0, 20))
-
-        ctk.CTkLabel(row3, text="Mic").pack(side="left")
-        self.mic_gain_slider = ctk.CTkSlider(row3, from_=0, to=2, number_of_steps=40, width=120, command=self._on_mic_gain)
-        self.mic_gain_slider.set(float(self.config_data.get("mic_gain", 1.0)))
-        self.mic_gain_slider.pack(side="left", padx=8)
-
-        ctk.CTkLabel(row3, text="Sounds").pack(side="left", padx=(12, 0))
-        self.sound_gain_slider = ctk.CTkSlider(row3, from_=0, to=2, number_of_steps=40, width=120, command=self._on_sound_gain)
-        self.sound_gain_slider.set(float(self.config_data.get("sound_gain", 0.8)))
-        self.sound_gain_slider.pack(side="left", padx=8)
-
-        ctk.CTkLabel(row3, text="Master").pack(side="left", padx=(12, 0))
-        self.master_slider = ctk.CTkSlider(row3, from_=0, to=2, number_of_steps=40, width=120, command=self._on_master_volume)
-        self.master_slider.set(float(self.config_data.get("master_volume", 1.0)))
-        self.master_slider.pack(side="left", padx=8)
-
-        self.player_frame = ctk.CTkFrame(self)
-        self.player_frame.pack(fill="x", padx=16, pady=(0, 8))
-
-        self.now_playing_label = ctk.CTkLabel(
-            self.player_frame,
-            text="No sound playing",
-            anchor="w",
-            font=ctk.CTkFont(size=13, weight="bold"),
+        self._fader_master, self.master_slider = self._make_fader(
+            "Master",
+            float(self.config_data.get("master_volume", 1.0)),
+            self._on_master_volume,
+            extra=master_pad,
         )
-        self.now_playing_label.pack(fill="x", padx=12, pady=(10, 4))
+        right.addWidget(self._fader_mic)
+        right.addWidget(self._fader_sounds)
+        right.addWidget(self._fader_master)
+        right.addStretch()
 
-        seek_row = ctk.CTkFrame(self.player_frame, fg_color="transparent")
-        seek_row.pack(fill="x", padx=12, pady=(0, 10))
+        columns.addLayout(left, stretch=1)
+        columns.addLayout(right, stretch=1)
+        controls_layout.addLayout(columns)
 
-        self.play_pause_btn = ctk.CTkButton(
-            seek_row,
-            text="▶",
-            width=36,
-            height=28,
-            font=ctk.CTkFont(size=16),
-            command=self._on_play_pause,
-            state="disabled",
-        )
-        self.play_pause_btn.pack(side="left", padx=(0, 6))
+        seek_row = QHBoxLayout()
+        self.now_playing_label = QLabel("")
+        self.now_playing_label.setFont(self.fonts.title)
+        self.now_playing_label.setWordWrap(False)
+        self.now_playing_label.setMaximumWidth(200)
+        self.now_playing_label.hide()
+        seek_row.addWidget(self.now_playing_label)
+        self.play_pause_btn = QPushButton("▶")
+        self.play_pause_btn.setFixedSize(46, 46)
+        self.play_pause_btn.setObjectName("accentBtn")
+        self.play_pause_btn.clicked.connect(self._on_play_pause)
+        self.play_pause_btn.setEnabled(False)
+        seek_row.addWidget(self.play_pause_btn)
+        self.time_current_label = QLabel("0:00")
+        self.time_current_label.setFont(self.fonts.mono)
+        self.time_current_label.setFixedWidth(44)
+        seek_row.addWidget(self.time_current_label)
+        self.seek_slider = QSlider(Qt.Orientation.Horizontal)
+        self.seek_slider.setRange(0, 1000)
+        self.seek_slider.setValue(0)
+        self.seek_slider.valueChanged.connect(self._on_seek)
+        seek_row.addWidget(self.seek_slider, stretch=1)
+        self.time_total_label = QLabel("0:00")
+        self.time_total_label.setFont(self.fonts.mono)
+        self.time_total_label.setFixedWidth(44)
+        seek_row.addWidget(self.time_total_label)
+        controls_layout.addLayout(seek_row)
 
-        self.time_current_label = ctk.CTkLabel(seek_row, text="0:00", width=42)
-        self.time_current_label.pack(side="left")
+        root.addWidget(controls_panel)
 
-        self.seek_slider = ctk.CTkSlider(
-            seek_row,
-            from_=0,
-            to=1000,
-            number_of_steps=1000,
-            command=self._on_seek,
-        )
-        self.seek_slider.set(0)
-        self.seek_slider.pack(side="left", fill="x", expand=True, padx=8)
+        sounds_header = QHBoxLayout()
+        sounds_title = QLabel("PADS")
+        sounds_title.setObjectName("sectionTitle")
+        sounds_header.addWidget(sounds_title)
+        sounds_header.addStretch()
+        root.addLayout(sounds_header)
 
-        self.time_total_label = ctk.CTkLabel(seek_row, text="0:00", width=42)
-        self.time_total_label.pack(side="left")
+        self.scroll_area = QScrollArea()
+        self.scroll_area.setObjectName("padBay")
+        self.scroll_area.setWidgetResizable(True)
+        self.scroll_area.setFrameShape(QFrame.Shape.NoFrame)
+        self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.scroll_area.setAutoFillBackground(False)
+        self.scroll_area.viewport().setAutoFillBackground(False)
+        self.scroll_area.viewport().setStyleSheet("background: transparent;")
+        self.grid_container = QWidget()
+        self.grid_container.setAutoFillBackground(False)
+        self.grid_container.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+        self.grid_container.setStyleSheet("background: transparent;")
+        self.grid_layout = QGridLayout(self.grid_container)
+        self.grid_layout.setContentsMargins(12, 12, 12, 12)
+        self.grid_layout.setHorizontalSpacing(TILE_SPACING)
+        self.grid_layout.setVerticalSpacing(TILE_SPACING)
+        self.scroll_area.setWidget(self.grid_container)
+        root.addWidget(self.scroll_area, stretch=1)
 
-        self.grid_frame = ctk.CTkScrollableFrame(self, label_text="Sounds")
-        self.grid_frame.pack(fill="both", expand=True, padx=16, pady=(0, 8))
-        self.grid_frame.bind("<Configure>", self._schedule_sound_grid_layout, add="+")
+        self.status_label = QLabel("Starting audio engine...")
+        self.status_label.setObjectName("status")
+        self.status_label.setWordWrap(True)
+        root.addWidget(self.status_label)
 
-        self.status_label = ctk.CTkLabel(self, text="Starting audio engine...", anchor="w")
-        self.status_label.pack(fill="x", padx=16, pady=(0, 12))
-        self.hotkey_hint_label = ctk.CTkLabel(
-            self,
-            text="",
-            anchor="w",
-            text_color="gray70",
-            font=ctk.CTkFont(size=12),
-        )
-        self.hotkey_hint_label.pack(fill="x", padx=16, pady=(0, 12))
+        self.hotkey_hint_label = QLabel("")
+        self.hotkey_hint_label.setObjectName("muted")
+        self.hotkey_hint_label.setFont(self.fonts.small)
+        self.hotkey_hint_label.setWordWrap(True)
+        root.addWidget(self.hotkey_hint_label)
         self._update_hotkey_hint()
-        self.after(30, self._poll_hotkeys)
-        self.after(200, self._poll_playback)
+        self._chassis.lower()
+
+    @staticmethod
+    def _field_label(text: str) -> QLabel:
+        label = QLabel(text)
+        label.setMinimumWidth(72)
+        label.setMaximumWidth(88)
+        return label
+
+    def _make_fader(
+        self,
+        name: str,
+        value: float,
+        on_change,
+        extra: QWidget | None = None,
+    ) -> tuple[QWidget, QSlider]:
+        box = QWidget()
+        row = QHBoxLayout(box)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(8)
+        label = QLabel(name)
+        label.setObjectName("muted")
+        label.setFixedWidth(54)
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(0, 200)
+        slider.setValue(int(value * 100))
+        slider.setMinimumWidth(100)
+        slider.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        slider.valueChanged.connect(on_change)
+        row.addWidget(label, 0, Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(slider, stretch=1)
+        if extra is not None:
+            row.addWidget(extra, 0, Qt.AlignmentFlag.AlignVCenter)
+        return box, slider
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        QTimer.singleShot(80, self._layout_sound_grid)
 
     def _poll_hotkeys(self) -> None:
         for event in self._hotkey_listener.poll():
-            if event == "capture:cancel":
+            if event == "capture:play:cancel":
                 self._reset_hotkey_button()
                 continue
-            if event.startswith("capture:"):
-                self._apply_captured_hotkey(int(event.split(":", 1)[1]))
+            if event.startswith("capture:play:"):
+                self._apply_captured_hotkey(int(event.split(":", 2)[2]))
                 continue
-            if event == "press":
+            if event == "capture:record:cancel":
+                self._reset_record_hotkey_button()
+                continue
+            if event.startswith("capture:record:"):
+                self._apply_captured_record_hotkey(int(event.split(":", 2)[2]))
+                continue
+            if event == "play:press":
                 if self._hotkey_mode == "hold":
                     self._hotkey_press()
                 else:
                     self._hotkey_toggle()
-            elif event == "release" and self._hotkey_mode == "hold":
+            elif event == "play:release" and self._hotkey_mode == "hold":
                 self._hotkey_release()
+            elif event == "record:press":
+                self._toggle_recording()
+
         interval = 30 if self._hotkey_listener.capturing else 80
-        self.after(interval, self._poll_hotkeys)
+        if self._hotkey_timer.interval() != interval:
+            self._hotkey_timer.setInterval(interval)
 
     def _reset_hotkey_button(self) -> None:
-        self.hotkey_btn.configure(
-            text=vk_to_label(self._hotkey_vk),
-            fg_color=ctk.ThemeManager.theme["CTkButton"]["fg_color"],
-        )
+        self.hotkey_btn.setText(vk_to_label(self._hotkey_vk))
+        self.hotkey_btn.setObjectName("")
+        self.hotkey_btn.setStyleSheet("")
+
+    def _reset_record_hotkey_button(self) -> None:
+        self.record_hotkey_btn.setText(vk_to_label(self._record_hotkey_vk))
+        self.record_hotkey_btn.setObjectName("")
+        self.record_hotkey_btn.setStyleSheet("")
 
     def _begin_hotkey_capture(self) -> None:
         if self._hotkey_listener.capturing:
             self._hotkey_listener.cancel_capture()
             self._reset_hotkey_button()
+            self._reset_record_hotkey_button()
             return
-        self.hotkey_btn.configure(text="Press a key...", fg_color="#2980b9")
-        self._hotkey_listener.begin_capture()
+        self.hotkey_btn.setText("Press a key…")
+        self.hotkey_btn.setObjectName("captureBtn")
+        self.hotkey_btn.setStyleSheet(build_stylesheet())
+        self._hotkey_listener.begin_capture("play")
+
+    def _begin_record_hotkey_capture(self) -> None:
+        if self._hotkey_listener.capturing:
+            self._hotkey_listener.cancel_capture()
+            self._reset_hotkey_button()
+            self._reset_record_hotkey_button()
+            return
+        self.record_hotkey_btn.setText("Press a key…")
+        self.record_hotkey_btn.setObjectName("captureBtn")
+        self.record_hotkey_btn.setStyleSheet(build_stylesheet())
+        self._hotkey_listener.begin_capture("record")
 
     def _apply_captured_hotkey(self, vk_code: int) -> None:
+        if vk_code == self._record_hotkey_vk:
+            QMessageBox.warning(
+                self,
+                "Hotkey conflict",
+                "Play key and Record key must be different.",
+            )
+            self._reset_hotkey_button()
+            return
         self._hotkey_vk = vk_code
         self._hotkey_listener.set_vk_code(vk_code)
         self._reset_hotkey_button()
         self._update_hotkey_hint()
-        self.after(0, self._persist_settings)
+        QTimer.singleShot(0, self._persist_settings)
+
+    def _apply_captured_record_hotkey(self, vk_code: int) -> None:
+        if vk_code == self._hotkey_vk:
+            QMessageBox.warning(
+                self,
+                "Hotkey conflict",
+                "Play key and Record key must be different.",
+            )
+            self._reset_record_hotkey_button()
+            return
+        self._record_hotkey_vk = vk_code
+        self._hotkey_listener.set_record_vk_code(vk_code)
+        self._reset_record_hotkey_button()
+        self._update_hotkey_hint()
+        QTimer.singleShot(0, self._persist_settings)
 
     def _update_hotkey_hint(self) -> None:
-        key = vk_to_label(self._hotkey_vk)
+        play_key = vk_to_label(self._hotkey_vk)
+        record_key = vk_to_label(self._record_hotkey_vk)
         if self._hotkey_mode == "hold":
-            text = f"Hold {key} anywhere to play the last sound. Release to pause."
+            play_text = f"Hold {play_key} anywhere to play the last sound. Release to pause."
         else:
-            text = f"Press {key} anywhere to toggle the last sound play/pause."
-        self.hotkey_hint_label.configure(text=text)
+            play_text = f"Press {play_key} anywhere to toggle the last sound play/pause."
+        self.hotkey_hint_label.setText(
+            f"{play_text}  Press {record_key} anywhere to start or stop recording."
+        )
 
     def _hotkey_status_text(self) -> str:
-        key = vk_to_label(self._hotkey_vk)
+        play_key = vk_to_label(self._hotkey_vk)
+        record_key = vk_to_label(self._record_hotkey_vk)
         if not self._hotkey_listener.installed:
-            return "Hotkey unavailable"
+            return "Hotkeys unavailable"
         if self._hotkey_mode == "hold":
-            return f"Hold {key} for last sound"
-        return f"Press {key} to toggle last sound"
+            play_text = f"Hold {play_key} for last sound"
+        else:
+            play_text = f"Press {play_key} to toggle last sound"
+        return f"{play_text} | {record_key} to record"
 
     def _on_hotkey_mode_changed(self, label: str) -> None:
         self._hotkey_mode = "hold" if label == "Hold" else "press"
@@ -1166,7 +1673,6 @@ class SoundboardApp(ctk.CTk):
         source = self._find_source(self._last_played_slot_id)
         if source is None:
             return
-
         slot_id = source.id
         if slot_id in self.engine.get_active_slots() and not self.engine.is_slot_paused(slot_id):
             self._hotkey_release()
@@ -1196,6 +1702,12 @@ class SoundboardApp(ctk.CTk):
         if not from_hotkey:
             self._set_status(f"Loading: {source.name}...")
 
+        if not self.engine.is_running:
+            try:
+                self.engine.start_engine()
+            except Exception:
+                self._start_engine()
+
         def work() -> None:
             try:
                 if self._play_tokens.get(source.id) != token:
@@ -1211,9 +1723,9 @@ class SoundboardApp(ctk.CTk):
                 if self._play_tokens.get(source.id) != token:
                     self.engine.stop_slot(source.id)
                     return
-                self.after(0, lambda s=source.id, n=source.name: self._on_play_started(s, n))
+                QTimer.singleShot(0, self, lambda s=source.id, n=source.name: self._on_play_started(s, n))
             except Exception as exc:
-                self.after(0, lambda e=exc, s=source.id: self._on_play_failed(s, e))
+                QTimer.singleShot(0, self, lambda e=exc, s=source.id: self._on_play_failed(s, e))
 
         threading.Thread(target=work, daemon=True).start()
 
@@ -1264,26 +1776,32 @@ class SoundboardApp(ctk.CTk):
 
     def _reset_seekbar(self) -> None:
         self._updating_seek = True
-        self.seek_slider.set(0)
+        self.seek_slider.setValue(0)
         self._updating_seek = False
-        self.time_current_label.configure(text="0:00")
-        self.time_total_label.configure(text="0:00")
-        self.now_playing_label.configure(text="No sound playing")
+        self.time_current_label.setText("0:00")
+        self.time_total_label.setText("0:00")
+        self._set_now_playing("")
         self._update_transport_button(enabled=False)
+
+    def _set_now_playing(self, text: str) -> None:
+        self.now_playing_label.setText(text)
+        self.now_playing_label.setVisible(bool(text.strip()))
 
     def _update_transport_button(self, *, playing: bool | None = None, enabled: bool | None = None) -> None:
         if self._loading_slot_id:
-            self.play_pause_btn.configure(state="disabled", text="▶")
+            self.play_pause_btn.setEnabled(False)
+            self.play_pause_btn.setText("▶")
             return
         if enabled is False or (enabled is None and not self._active_slot_id):
-            self.play_pause_btn.configure(state="disabled", text="▶")
+            self.play_pause_btn.setEnabled(False)
+            self.play_pause_btn.setText("▶")
             return
-        self.play_pause_btn.configure(state="normal")
+        self.play_pause_btn.setEnabled(True)
         if playing is None:
             playing = bool(
                 self._active_slot_id and not self.engine.is_slot_paused(self._active_slot_id)
             )
-        self.play_pause_btn.configure(text="⏸" if playing else "▶")
+        self.play_pause_btn.setText("⏸" if playing else "▶")
 
     def _on_play_pause(self) -> None:
         if not self._active_slot_id:
@@ -1298,7 +1816,7 @@ class SoundboardApp(ctk.CTk):
             self._update_transport_button(playing=False)
             self._set_status(f"Paused: {name}")
 
-    def _on_seek(self, value: float) -> None:
+    def _on_seek(self, value: int) -> None:
         if self._updating_seek or not self._active_slot_id:
             return
         self.engine.seek_slot(self._active_slot_id, float(value) / 1000.0)
@@ -1306,11 +1824,13 @@ class SoundboardApp(ctk.CTk):
     def _poll_playback(self) -> None:
         if self._recording_ui_active:
             if self.engine.is_recording():
-                self._set_status(f"Recording system audio... {format_time(self.engine.recording_duration())}")
+                self._set_status(
+                    f"Recording system audio... {format_time(self.engine.recording_duration())}"
+                )
             else:
                 self._finish_recording()
         elif self._loading_slot_id:
-            self.now_playing_label.configure(text=f"Loading: {self._source_name(self._loading_slot_id)}...")
+            self._set_now_playing(f"Loading: {self._source_name(self._loading_slot_id)}...")
             self._update_transport_button(enabled=False)
         else:
             info = self.engine.get_playback_info()
@@ -1318,17 +1838,16 @@ class SoundboardApp(ctk.CTk):
                 self._active_slot_id = info["slot_id"]
                 paused = info.get("paused", False)
                 title = self._source_name(info["slot_id"])
-                self.now_playing_label.configure(text=f"Paused: {title}" if paused else title)
+                self._set_now_playing(f"Paused: {title}" if paused else title)
                 self._updating_seek = True
-                self.seek_slider.set(info["ratio"] * 1000)
+                self.seek_slider.setValue(int(info["ratio"] * 1000))
                 self._updating_seek = False
-                self.time_current_label.configure(text=format_time(info["position_sec"]))
-                self.time_total_label.configure(text=format_time(info["duration_sec"]))
+                self.time_current_label.setText(format_time(info["position_sec"]))
+                self.time_total_label.setText(format_time(info["duration_sec"]))
                 self._update_transport_button(playing=not paused)
             elif not self.engine.get_active_slots():
                 self._active_slot_id = None
                 self._reset_seekbar()
-        self.after(200, self._poll_playback)
 
     def _stop_other_sounds(self, except_slot: str | None = None) -> None:
         for slot_id in list(self.engine.get_active_slots()):
@@ -1355,27 +1874,44 @@ class SoundboardApp(ctk.CTk):
         out_idx = self.engine.output_device
         listen_idx = self.engine.monitor_device
 
-        mic_label = next((l for i, l in zip([i for i, _ in self._input_devices], mic_labels) if i == mic_idx), mic_labels[0] if mic_labels else "")
-        out_label = next((l for i, l in zip([i for i, _ in self._output_devices], out_labels) if i == out_idx), out_labels[0] if out_labels else "")
+        mic_label = next(
+            (label for i, label in zip([i for i, _ in self._input_devices], mic_labels) if i == mic_idx),
+            mic_labels[0] if mic_labels else "",
+        )
+        out_label = next(
+            (label for i, label in zip([i for i, _ in self._output_devices], out_labels) if i == out_idx),
+            out_labels[0] if out_labels else "",
+        )
         listen_label = next(
-            (l for i, l in zip([i for i, _ in self._listen_devices], listen_labels) if i == listen_idx),
+            (
+                label
+                for i, label in zip([i for i, _ in self._listen_devices], listen_labels)
+                if i == listen_idx
+            ),
             listen_labels[0] if listen_labels else "",
         )
 
-        if self.mic_menu is not None:
-            self.mic_menu.configure(values=mic_labels or ["No inputs found"])
-        if self.out_menu is not None:
-            self.out_menu.configure(values=out_labels or ["No outputs found"])
-        if self.listen_menu is not None:
-            self.listen_menu.configure(values=listen_labels or ["No speakers found"])
-
-        self.mic_var.set(mic_label)
-        self.out_var.set(out_label)
-        self.listen_var.set(listen_label)
+        self._updating_device_menus = True
+        for combo, labels, selected in (
+            (self.mic_menu, mic_labels or ["No inputs found"], mic_label),
+            (self.out_menu, out_labels or ["No outputs found"], out_label),
+            (self.listen_menu, listen_labels or ["No speakers found"], listen_label),
+        ):
+            if combo is None:
+                continue
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItems(labels)
+            if selected:
+                idx = combo.findText(selected)
+                if idx >= 0:
+                    combo.setCurrentIndex(idx)
+            combo.blockSignals(False)
+        self._updating_device_menus = False
 
     def _open_settings(self) -> None:
         dialog = SettingsDialog(self)
-        self.wait_window(dialog)
+        dialog.exec()
 
     def _device_index_from_label(self, label: str) -> int | None:
         if label.startswith("[") and "]" in label:
@@ -1386,85 +1922,102 @@ class SoundboardApp(ctk.CTk):
         return None
 
     def _sound_grid_column_count(self) -> int:
-        self.grid_frame.update_idletasks()
-        width = self.grid_frame.winfo_width()
+        width = self.scroll_area.viewport().width()
         if width <= 1:
-            width = max(self.winfo_width() - 32, BUTTON_SIZE[0] + TILE_PADX)
-        tile_span = BUTTON_SIZE[0] + TILE_PADX
+            width = max(self.width() - 48, BUTTON_SIZE.width() + TILE_SPACING)
+        tile_span = BUTTON_SIZE.width() + TILE_SPACING
         return max(1, width // tile_span)
 
-    def _schedule_sound_grid_layout(self, _event=None) -> None:
-        if self._grid_layout_job is not None:
-            self.after_cancel(self._grid_layout_job)
-        self._grid_layout_job = self.after(80, self._layout_sound_grid)
-
     def _layout_sound_grid(self) -> None:
-        self._grid_layout_job = None
-        if not self.grid_frame.winfo_exists():
-            return
-
         columns = self._sound_grid_column_count()
         self._grid_columns = columns
 
-        if self._add_sound_btn is not None and self._add_sound_btn.winfo_exists():
-            self._add_sound_btn.grid(row=0, column=0, padx=8, pady=8)
+        if self._add_sound_btn is not None:
+            self.grid_layout.addWidget(self._add_sound_btn, 0, 0)
 
         for idx, source in enumerate(self.sources):
             btn = self.sound_buttons.get(source.id)
-            if btn is None or not btn.winfo_exists():
+            if btn is None:
                 continue
             row, col = divmod(idx + 1, columns)
-            btn.grid(row=row, column=col, padx=8, pady=8)
+            self.grid_layout.addWidget(btn, row, col)
 
-        for col in range(max(columns, 12)):
-            if col < columns:
-                self.grid_frame.grid_columnconfigure(col, weight=1, uniform="sound_col")
-            else:
-                self.grid_frame.grid_columnconfigure(col, weight=0, uniform="")
+        for col in range(columns):
+            self.grid_layout.setColumnStretch(col, 1)
 
         for btn in self.sound_buttons.values():
-            btn._title.refresh()
+            btn._refresh_title()
 
     def _refresh_sound_grid(self) -> None:
-        for widget in self.grid_frame.winfo_children():
-            widget.destroy()
+        while self.grid_layout.count():
+            item = self.grid_layout.takeAt(0)
+            widget = item.widget()
+            if widget:
+                widget.setParent(None)
+                widget.deleteLater()
         self.sound_buttons.clear()
 
-        self._add_sound_btn = ctk.CTkButton(
-            self.grid_frame,
-            text="+",
-            width=BUTTON_SIZE[0],
-            height=BUTTON_SIZE[1],
-            font=ctk.CTkFont(size=28),
-            fg_color="gray30",
-            hover_color="gray40",
-            command=self._add_sound,
-        )
+        self._add_sound_btn = AddSoundTile(fonts=self.fonts, on_add=self._add_sound)
 
-        for source in self.sources:
-            btn = SoundButton(
-                self.grid_frame,
+        for idx, source in enumerate(self.sources):
+            btn = SoundTile(
                 source=source,
+                fonts=self.fonts,
                 on_play=self._on_sound_play,
                 on_edit=self._edit_sound,
                 on_delete=self._delete_sound,
+                parent=self.grid_container,
+                pad_index=idx,
             )
             self.sound_buttons[source.id] = btn
 
         self._layout_sound_grid()
 
-    def _start_engine(self) -> None:
+    def _apply_default_devices(self) -> bool:
+        mic, out, listen = resolve_default_devices()
+        changed = (
+            self.engine.mic_device != mic
+            or self.engine.output_device != out
+            or self.engine.monitor_device != listen
+        )
+        self.engine.mic_device = mic
+        self.engine.output_device = out
+        self.engine.monitor_device = listen
+        if changed:
+            self._populate_device_menus()
+        return find_vb_cable_output() is not None
+
+    def _start_engine(self, attempt: int = 0) -> None:
+        max_attempts = 10
+        retry_ms = 1500
+
+        if self.config_data.get("mic_device") is None or self.config_data.get("output_device") is None:
+            self._apply_default_devices()
+
         try:
+            if self.engine.is_running:
+                self.engine.stop_engine()
             self.engine.start_engine()
             mic = sd_name(self.engine.mic_device)
             out = sd_name(self.engine.output_device)
             hotkey = self._hotkey_status_text()
             self._set_status(f"Ready — Mic: {mic} → Output: {out} | {hotkey}")
+            if (
+                self.config_data.get("mic_device") is None
+                or self.config_data.get("output_device") is None
+                or self.config_data.get("listen_device") is None
+            ):
+                self._persist_settings()
         except Exception as exc:
+            if attempt + 1 < max_attempts:
+                self._apply_default_devices()
+                self._set_status(f"Waiting for audio devices... ({attempt + 1}/{max_attempts})")
+                QTimer.singleShot(retry_ms, lambda a=attempt + 1: self._start_engine(a))
+                return
             self._set_status(f"Engine error: {exc}")
 
     def _set_status(self, text: str) -> None:
-        self.status_label.configure(text=text)
+        self.status_label.setText(text)
 
     def _on_sound_play(self, source: SoundSource, stop_only: bool = False) -> None:
         if not stop_only and self._loading_slot_id == source.id:
@@ -1494,9 +2047,9 @@ class SoundboardApp(ctk.CTk):
             info = self.engine.get_playback_info(slot_id)
             if info:
                 self._updating_seek = True
-                self.seek_slider.set(0)
+                self.seek_slider.setValue(0)
                 self._updating_seek = False
-                self.time_total_label.configure(text=format_time(info["duration_sec"]))
+                self.time_total_label.setText(format_time(info["duration_sec"]))
             if self._hotkey_loading and self._hotkey_mode == "hold" and not self._hotkey_hold:
                 self.engine.pause_slot(slot_id)
                 self._update_transport_button(playing=False)
@@ -1514,7 +2067,7 @@ class SoundboardApp(ctk.CTk):
         self._active_slot_id = None
         self._set_button_playing(slot_id, False)
         self._reset_seekbar()
-        messagebox.showerror("Playback error", str(exc))
+        QMessageBox.critical(self, "Playback error", str(exc))
         self._set_status("Ready")
 
     def _set_button_playing(self, slot_id: str, playing: bool) -> None:
@@ -1546,10 +2099,12 @@ class SoundboardApp(ctk.CTk):
         try:
             self.engine.start_recording()
         except RuntimeError as exc:
-            messagebox.showerror("Record", str(exc), parent=self)
+            QMessageBox.critical(self, "Record", str(exc))
             return
         self._recording_ui_active = True
-        self.record_btn.configure(text="Stop", fg_color="#c0392b", hover_color="#922b21")
+        self.record_btn.setText("STOP")
+        self.record_btn.setObjectName("dangerBtn")
+        self.record_btn.setStyleSheet(build_stylesheet())
         self._set_status("Recording system audio... 0:00")
 
     def _finish_recording(self) -> None:
@@ -1561,14 +2116,13 @@ class SoundboardApp(ctk.CTk):
         try:
             samples = self.engine.stop_recording()
         except RuntimeError as exc:
-            messagebox.showerror("Record failed", str(exc), parent=self)
+            QMessageBox.critical(self, "Record failed", str(exc))
             self._set_status("Recording failed")
             return
-        self.record_btn.configure(
-            text="Record",
-            fg_color=ctk.ThemeManager.theme["CTkButton"]["fg_color"],
-            hover_color=ctk.ThemeManager.theme["CTkButton"]["hover_color"],
-        )
+
+        self.record_btn.setText("REC")
+        self.record_btn.setObjectName("accentBtn")
+        self.record_btn.setStyleSheet(build_stylesheet())
 
         min_samples = int(SAMPLE_RATE * 0.1)
         if samples is None or samples.size < min_samples:
@@ -1578,12 +2132,11 @@ class SoundboardApp(ctk.CTk):
         duration_sec = duration or samples.size / SAMPLE_RATE
         default_name = f"Recording {datetime.now().strftime('%H-%M-%S')}"
         dialog = SaveRecordingDialog(self, default_name, duration_sec)
-        self.wait_window(dialog)
-        if not dialog.result:
+        if dialog.exec() != QDialog.DialogCode.Accepted or not dialog.result_name:
             self._set_status("Recording discarded")
             return
 
-        name = dialog.result
+        name = dialog.result_name
         base = safe_recording_filename(name)
         folder = recordings_dir()
         path = folder / f"{base}.wav"
@@ -1595,7 +2148,7 @@ class SoundboardApp(ctk.CTk):
         try:
             save_wav_mono(path, samples)
         except OSError as exc:
-            messagebox.showerror("Save failed", str(exc), parent=self)
+            QMessageBox.critical(self, "Save failed", str(exc))
             self._set_status("Could not save recording")
             return
 
@@ -1613,16 +2166,14 @@ class SoundboardApp(ctk.CTk):
 
     def _add_sound(self) -> None:
         dialog = AddSoundDialog(self)
-        self.wait_window(dialog)
-        if dialog.result:
-            self.sources.append(dialog.result)
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.result:
+            self.sources.insert(0, dialog.result)
             self._persist()
             self._refresh_sound_grid()
 
     def _edit_sound(self, source: SoundSource) -> None:
         dialog = AddSoundDialog(self, source=source)
-        self.wait_window(dialog)
-        if dialog.result:
+        if dialog.exec() == QDialog.DialogCode.Accepted and dialog.result:
             for i, s in enumerate(self.sources):
                 if s.id == source.id:
                     self.sources[i] = dialog.result
@@ -1631,17 +2182,25 @@ class SoundboardApp(ctk.CTk):
             self._refresh_sound_grid()
 
     def _delete_sound(self, source: SoundSource) -> None:
-        if messagebox.askyesno("Delete sound", f"Remove '{source.name}'?"):
-            self.engine.stop_slot(source.id)
-            file_error = try_delete_recording_file(source)
-            self.sources = [s for s in self.sources if s.id != source.id]
-            self._persist()
-            self._refresh_sound_grid()
-            if file_error:
-                messagebox.showwarning(
-                    "Delete file",
-                    f"Removed from N board, but the file could not be deleted:\n{file_error}",
-                )
+        reply = QMessageBox.question(
+            self,
+            "Delete sound",
+            f"Remove '{source.name}'?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        self.engine.stop_slot(source.id)
+        file_error = try_delete_recording_file(source)
+        self.sources = [s for s in self.sources if s.id != source.id]
+        self._persist()
+        self._refresh_sound_grid()
+        if file_error:
+            QMessageBox.warning(
+                self,
+                "Delete file",
+                f"Removed from N board, but the file could not be deleted:\n{file_error}",
+            )
 
     def _restart_engine(self) -> None:
         was_running = self.engine.is_running
@@ -1664,44 +2223,50 @@ class SoundboardApp(ctk.CTk):
         self._restart_engine()
 
     def _on_listen_changed(self, label: str) -> None:
+        if self._updating_device_menus:
+            return
         idx = self._device_index_from_label(label)
         if idx is not None:
             self.engine.set_monitor_device(idx)
             self._persist_settings()
 
-    def _on_monitor_toggle(self) -> None:
-        enabled = self.monitor_var.get()
+    def _on_monitor_toggle(self, enabled: bool) -> None:
         self.engine.set_monitor_enabled(enabled)
         self._persist_settings()
         if enabled and self.engine.monitor_device is None:
-            messagebox.showwarning(
+            QMessageBox.warning(
+                self,
                 "No listen device",
                 "Choose speakers or headphones under Listen on.",
             )
 
     def _on_mic_changed(self, label: str) -> None:
+        if self._updating_device_menus:
+            return
         idx = self._device_index_from_label(label)
         if idx is not None:
             self._apply_devices(idx, self.engine.output_device)
 
     def _on_output_changed(self, label: str) -> None:
+        if self._updating_device_menus:
+            return
         idx = self._device_index_from_label(label)
         if idx is not None:
             self._apply_devices(self.engine.mic_device, idx)
 
-    def _on_mic_mute(self) -> None:
-        self.engine.set_mic_muted(self.mic_mute_var.get())
+    def _on_mic_mute(self, muted: bool) -> None:
+        self.engine.set_mic_muted(muted)
 
-    def _on_mic_gain(self, value: float) -> None:
-        self.engine.mic_gain = value
+    def _on_mic_gain(self, value: int) -> None:
+        self.engine.mic_gain = value / 100.0
         self._persist_settings()
 
-    def _on_sound_gain(self, value: float) -> None:
-        self.engine.sound_gain = value
+    def _on_sound_gain(self, value: int) -> None:
+        self.engine.sound_gain = value / 100.0
         self._persist_settings()
 
-    def _on_master_volume(self, value: float) -> None:
-        self.engine.master_volume = value
+    def _on_master_volume(self, value: int) -> None:
+        self.engine.master_volume = value / 100.0
         self._persist_settings()
 
     def _persist_settings(self) -> None:
@@ -1714,6 +2279,7 @@ class SoundboardApp(ctk.CTk):
             "sound_gain": self.engine.sound_gain,
             "master_volume": self.engine.master_volume,
             "hotkey_vk": self._hotkey_vk,
+            "record_hotkey_vk": self._record_hotkey_vk,
             "hotkey_mode": self._hotkey_mode,
             "onboarding_complete": bool(self.config_data.get("onboarding_complete", False)),
         }
@@ -1723,20 +2289,18 @@ class SoundboardApp(ctk.CTk):
         self._persist_settings()
 
     def bring_to_front(self) -> None:
-        if self.state() == "iconic":
-            self.deiconify()
-        self.lift()
-        self.attributes("-topmost", True)
-        self.after(50, lambda: self.attributes("-topmost", False))
-        self.focus_force()
+        if self.isMinimized():
+            self.showNormal()
+        self.raise_()
+        self.activateWindow()
 
-    def _on_close(self) -> None:
+    def closeEvent(self, event) -> None:  # noqa: N802
         self._hotkey_listener.stop()
         if self.engine.is_recording():
             self.engine.stop_recording()
         self.engine.stop_engine()
         self._persist_settings()
-        self.destroy()
+        event.accept()
 
 
 def sd_name(device_index: int | None) -> str:
@@ -1755,12 +2319,15 @@ def main() -> None:
 
     def on_activate() -> None:
         if app_ref:
-            app_ref[0].after(0, app_ref[0].bring_to_front)
+            QTimer.singleShot(0, app_ref[0], app_ref[0].bring_to_front)
 
+    qt_app = QApplication(sys.argv)
+    qt_app.setStyleSheet(build_stylesheet())
     enforce_single_instance(on_activate)
-    app = SoundboardApp()
-    app_ref.append(app)
-    app.mainloop()
+    window = SoundboardApp()
+    app_ref.append(window)
+    window.showMaximized()
+    sys.exit(qt_app.exec())
 
 
 if __name__ == "__main__":

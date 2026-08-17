@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import subprocess
 import sys
 import threading
@@ -97,6 +98,38 @@ def format_timestamp(seconds: float | None) -> str:
     if minutes:
         return f"{minutes}:{secs:02d}"
     return str(secs)
+
+
+def probe_media_duration(source: str, source_type: SourceType) -> float | None:
+    """Return media length in seconds, or None if it cannot be read."""
+    if not source.strip():
+        return None
+    try:
+        if source_type == SourceType.FILE:
+            path = Path(source).expanduser()
+            if not path.is_file():
+                return None
+            kwargs: dict = {"capture_output": True, "text": True}
+            if sys.platform == "win32":
+                kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+            result = subprocess.run(
+                [get_ffmpeg_path(), "-nostdin", "-i", str(path)],
+                **kwargs,
+            )
+            text = f"{result.stderr or ''}{result.stdout or ''}"
+            match = re.search(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
+            if not match:
+                return None
+            hours, minutes, seconds = match.groups()
+            return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+
+        ydl_opts = {"quiet": True, "noplaylist": True, "skip_download": True}
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(source, download=False)
+        duration = info.get("duration") if info else None
+        return float(duration) if duration else None
+    except Exception:
+        return None
 
 
 def save_wav_mono(path: Path, samples: np.ndarray, sample_rate: int = SAMPLE_RATE) -> None:
@@ -301,6 +334,21 @@ def find_compatible_devices(
     default_out = _wasapi_equivalent(default_out) or default_out
     mic = find_mic_device(mic_preferred, hostapi=sd.query_devices(default_out)["hostapi"])
     return mic, default_out
+
+
+def resolve_default_devices() -> tuple[int, int, int | None]:
+    """Prefer VB-Cable output with a matching mic and a listen device."""
+    out = find_vb_cable_output()
+    if out is not None:
+        hostapi = sd.query_devices(out)["hostapi"]
+        mic = find_mic_device(hostapi=hostapi)
+        if _same_hostapi(mic, out):
+            listen = find_listen_device(exclude=out)
+            return mic, out, listen
+
+    mic, out = find_compatible_devices(None, out)
+    listen = find_listen_device(exclude=out)
+    return mic, out, listen
 
 
 def list_input_devices() -> list[tuple[int, str]]:

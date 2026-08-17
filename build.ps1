@@ -1,4 +1,4 @@
-# Build NBoard.exe (no console window, bundled ffmpeg + Tcl/Tk).
+# Build NBoard.exe (no console window, bundled ffmpeg + PySide6).
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
@@ -11,7 +11,6 @@ if (-not (Test-Path $venvPython)) {
 Write-Host "Installing dependencies into .venv..."
 & $venvPython -m pip install -r requirements.txt
 
-& $venvPython prepare_tcltk.py
 & $venvPython prepare_icon.py
 
 $ffmpegExe = Join-Path $PSScriptRoot "vendor\ffmpeg\ffmpeg.exe"
