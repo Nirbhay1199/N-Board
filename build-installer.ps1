@@ -2,9 +2,11 @@
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
 
-$driverExe = Join-Path $PSScriptRoot "driver\VBCABLE_Setup_x64.exe"
-if (-not (Test-Path $driverExe)) {
-    throw "Missing driver\VBCABLE_Setup_x64.exe. Add the VB-Cable setup to the driver folder."
+$driverDir = Join-Path $PSScriptRoot "driver"
+$driverExe = Join-Path $driverDir "VBCABLE_Setup_x64.exe"
+$driverInf = Join-Path $driverDir "vbMmeCable64_win10.inf"
+if (-not (Test-Path $driverExe) -or -not (Test-Path $driverInf)) {
+    throw "VB-Cable package is incomplete. Extract the full VB-Cable ZIP into the driver folder (EXE, INF, SYS, and CAT files)."
 }
 
 Write-Host "Building NBoard.exe..."

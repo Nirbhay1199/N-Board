@@ -36,14 +36,14 @@ Name: "installvbcable"; Description: "Install &VB-Audio Virtual Cable driver (re
 
 [Files]
 Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\driver\{#VBCableSetup}"; DestDir: "{tmp}"; Flags: deleteafterinstall; Tasks: installvbcable
+Source: "..\driver\*"; DestDir: "{tmp}\vbcable"; Flags: ignoreversion recursesubdirs createallsubdirs deleteafterinstall; Tasks: installvbcable
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: desktopicon
 
 [Run]
-Filename: "{tmp}\{#VBCableSetup}"; Parameters: "-i -h"; StatusMsg: "Installing VB-Audio Virtual Cable..."; Tasks: installvbcable; Flags: waituntilterminated runhidden
+Filename: "{tmp}\vbcable\{#VBCableSetup}"; StatusMsg: "Installing VB-Audio Virtual Cable..."; Tasks: installvbcable; Flags: waituntilterminated
 Filename: "{app}\{#MyAppExeName}"; Description: "Launch {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
 [Messages]
