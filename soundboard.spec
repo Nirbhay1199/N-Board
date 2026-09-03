@@ -29,6 +29,15 @@ if not ffmpeg_exe.is_file():
     )
 ffmpeg_binaries = [(str(ffmpeg_exe), "ffmpeg")]
 
+deno_exe = Path("vendor/deno/deno.exe")
+if not deno_exe.is_file():
+    raise SystemExit(
+        "Missing vendor/deno/deno.exe — run .\\build.ps1 to download Deno first."
+    )
+deno_binaries = [(str(deno_exe), "deno")]
+
+ejs_datas, ejs_binaries, ejs_hiddenimports = collect_all("yt_dlp_ejs")
+
 icon_png = Path("resources/icon.png")
 icon_ico = Path("resources/icon.ico")
 if not icon_png.is_file():
@@ -43,9 +52,9 @@ resource_datas = [
 a = Analysis(
     ["soundboard.py"],
     pathex=[],
-    binaries=pyside_binaries + sd_binaries + sc_binaries + ffmpeg_binaries,
-    datas=pyside_datas + sd_datas + sc_datas + resource_datas,
-    hiddenimports=pyside_hiddenimports + sd_hiddenimports + sc_hiddenimports,
+    binaries=pyside_binaries + sd_binaries + sc_binaries + ffmpeg_binaries + deno_binaries + ejs_binaries,
+    datas=pyside_datas + sd_datas + sc_datas + resource_datas + ejs_datas,
+    hiddenimports=pyside_hiddenimports + sd_hiddenimports + sc_hiddenimports + ejs_hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -69,7 +78,7 @@ exe = EXE(
     bootloader_ignore_signals=False,
     strip=False,
     upx=True,
-    upx_exclude=[],
+    upx_exclude=["deno.exe", "ffmpeg.exe"],
     runtime_tmpdir=None,
     console=False,
     disable_windowed_traceback=False,

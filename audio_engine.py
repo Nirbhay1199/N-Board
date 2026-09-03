@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -47,6 +48,40 @@ def get_ffmpeg_path() -> str:
         if candidate.is_file():
             return str(candidate)
     return "ffmpeg"
+
+
+def get_deno_path() -> str | None:
+    candidates: list[Path] = []
+    if getattr(sys, "frozen", False):
+        meipass = Path(sys._MEIPASS)
+        candidates.append(meipass / "deno" / "deno.exe")
+        candidates.append(meipass / "deno.exe")
+        candidates.append(Path(sys.executable).resolve().parent / "deno.exe")
+    candidates.append(Path(__file__).resolve().parent / "vendor" / "deno" / "deno.exe")
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which("deno")
+
+
+def _ydl_js_opts() -> dict:
+    """YouTube needs an external JS runtime plus EJS solver scripts."""
+    runtimes: dict[str, dict] = {}
+    deno = get_deno_path()
+    if deno:
+        runtimes["deno"] = {"path": deno}
+    node = shutil.which("node")
+    if node:
+        runtimes["node"] = {"path": node}
+    opts: dict = {
+        "quiet": True,
+        "noplaylist": True,
+        "noprogress": True,
+        "remote_components": ["ejs:github"],
+    }
+    if runtimes:
+        opts["js_runtimes"] = runtimes
+    return opts
 
 
 class SourceType(str, Enum):
@@ -123,7 +158,7 @@ def probe_media_duration(source: str, source_type: SourceType) -> float | None:
             hours, minutes, seconds = match.groups()
             return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
-        ydl_opts = {"quiet": True, "noplaylist": True, "skip_download": True}
+        ydl_opts = {**_ydl_js_opts(), "skip_download": True}
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             info = ydl.extract_info(source, download=False)
         duration = info.get("duration") if info else None
@@ -489,10 +524,8 @@ def resolve_audio_url(source: str, source_type: SourceType) -> tuple[str, str | 
         return str(path.resolve()), None
 
     ydl_opts = {
-        "format": "bestaudio[acodec=opus]/bestaudio[ext=m4a]/bestaudio/best",
-        "quiet": True,
-        "noplaylist": True,
-        "js_runtimes": {"node": {}},
+        **_ydl_js_opts(),
+        "format": "bestaudio/best",
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(source, download=False)
