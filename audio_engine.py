@@ -872,7 +872,7 @@ class AudioEngine:
         self.master_volume = master_volume
         self.mic_gain = mic_gain
         self.sound_gain = sound_gain
-        self.mic_muted = False
+        self.mic_muted = True
         self.monitor_enabled = monitor_enabled
         self.monitor_device = monitor_device or find_listen_device(exclude=self.output_device)
 

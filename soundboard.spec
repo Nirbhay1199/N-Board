@@ -44,9 +44,13 @@ if not icon_png.is_file():
     raise SystemExit("Missing resources/icon.png")
 if not icon_ico.is_file():
     raise SystemExit("Missing resources/icon.ico — run .\\build.ps1 or python prepare_icon.py")
+space_grotesk = Path("Space_Grotesk/SpaceGrotesk-VariableFont_wght.ttf")
+if not space_grotesk.is_file():
+    raise SystemExit("Missing Space_Grotesk/SpaceGrotesk-VariableFont_wght.ttf")
 resource_datas = [
     (str(icon_png), "resources"),
     (str(icon_ico), "resources"),
+    (str(space_grotesk), "fonts"),
 ]
 
 a = Analysis(

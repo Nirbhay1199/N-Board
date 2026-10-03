@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
-import shutil
 import sys
 import threading
 import uuid
@@ -117,10 +115,6 @@ def config_path() -> Path:
     return nboard_dir() / "config.json"
 
 
-def legacy_config_path() -> Path:
-    return Path(os.environ.get("APPDATA", ".")) / "SoundBoard" / "config.json"
-
-
 def recordings_dir() -> Path:
     return nboard_dir()
 
@@ -129,6 +123,32 @@ def resource_path(name: str) -> Path:
     if getattr(sys, "frozen", False):
         return Path(sys._MEIPASS) / "resources" / name
     return Path(__file__).resolve().parent / "resources" / name
+
+
+UI_FONT_FAMILY = "Space Grotesk"
+
+
+def space_grotesk_path() -> Path:
+    name = "SpaceGrotesk-VariableFont_wght.ttf"
+    if getattr(sys, "frozen", False):
+        return Path(sys._MEIPASS) / "fonts" / name
+    return Path(__file__).resolve().parent / "Space_Grotesk" / name
+
+
+def load_space_grotesk() -> str:
+    global UI_FONT_FAMILY
+    path = space_grotesk_path()
+    if not path.is_file():
+        return UI_FONT_FAMILY
+    font_id = QFontDatabase.addApplicationFont(str(path))
+    if font_id < 0:
+        return UI_FONT_FAMILY
+    families = QFontDatabase.applicationFontFamilies(font_id)
+    if "Space Grotesk" in families:
+        UI_FONT_FAMILY = "Space Grotesk"
+    elif families:
+        UI_FONT_FAMILY = families[0]
+    return UI_FONT_FAMILY
 
 
 def format_time(seconds: float) -> str:
@@ -142,19 +162,7 @@ def safe_recording_filename(name: str) -> str:
     return cleaned or "recording"
 
 
-def _migrate_legacy_config() -> None:
-    target = config_path()
-    legacy = legacy_config_path()
-    if target.exists() or not legacy.exists():
-        return
-    try:
-        shutil.copy2(legacy, target)
-    except OSError:
-        pass
-
-
 def load_config() -> dict:
-    _migrate_legacy_config()
     path = config_path()
     if path.exists():
         try:
@@ -231,24 +239,40 @@ def sources_to_config(sources: list[SoundSource], settings: dict) -> dict:
 
 class AppFonts:
     def __init__(self) -> None:
-        self.display = self._pick(["Agency FB", "Impact", "Bahnschrift", "Segoe UI Black"], 40, QFont.Weight.Bold)
-        self.title = self._pick(["Bahnschrift", "Agency FB", "Segoe UI"], 16, QFont.Weight.Bold)
-        self.body = self._pick(["Bahnschrift", "Segoe UI"], 10)
-        self.body_bold = QFont(self.body)
-        self.body_bold.setWeight(QFont.Weight.Bold)
-        self.small = self._pick(["Bahnschrift", "Segoe UI"], 8)
-        self.mono = self._pick(["Consolas", "Lucida Console", "Cascadia Mono"], 10)
-        self.mono_bold = QFont(self.mono)
-        self.mono_bold.setWeight(QFont.Weight.Bold)
-        self.tile = self._pick(["Bahnschrift", "Agency FB", "Segoe UI"], 10, QFont.Weight.Bold)
+        self.display = self._font(40, QFont.Weight.Bold)
+        self.title = self._font(16, QFont.Weight.Bold)
+        self.body = self._font(10)
+        self.body_bold = self._font(10, QFont.Weight.Bold)
+        self.small = self._font(8)
+        self.mono = self._font(10)
+        self.mono_bold = self._font(10, QFont.Weight.Bold)
+        self.tile = self._font(10, QFont.Weight.Bold)
 
     @staticmethod
-    def _pick(candidates: list[str], size: int, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
-        families = set(QFontDatabase.families())
-        family = next((name for name in candidates if name in families), "Segoe UI")
-        font = QFont(family, size)
+    def _font(size: int, weight: QFont.Weight = QFont.Weight.Normal) -> QFont:
+        font = QFont(UI_FONT_FAMILY, size)
         font.setWeight(weight)
         return font
+
+
+def _paint_tick(widget: QCheckBox | QRadioButton, sub_element: QStyle.SubElement) -> None:
+    if not widget.isChecked():
+        return
+    option = QStyleOptionButton()
+    widget.initStyleOption(option)
+    box = widget.style().subElementRect(sub_element, option, widget)
+    painter = QPainter(widget)
+    painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    pen = QPen(QColor("#061018"), 2.2)
+    pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    painter.setPen(pen)
+    path = QPainterPath()
+    path.moveTo(box.x() + box.width() * 0.20, box.y() + box.height() * 0.52)
+    path.lineTo(box.x() + box.width() * 0.42, box.y() + box.height() * 0.74)
+    path.lineTo(box.x() + box.width() * 0.80, box.y() + box.height() * 0.26)
+    painter.drawPath(path)
+    painter.end()
 
 
 class TickCheckBox(QCheckBox):
@@ -258,23 +282,17 @@ class TickCheckBox(QCheckBox):
 
     def paintEvent(self, event) -> None:  # noqa: N802
         super().paintEvent(event)
-        if not self.isChecked():
-            return
-        option = QStyleOptionButton()
-        self.initStyleOption(option)
-        box = self.style().subElementRect(QStyle.SubElement.SE_CheckBoxIndicator, option, self)
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        pen = QPen(QColor("#061018"), 2.2)
-        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
-        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
-        painter.setPen(pen)
-        path = QPainterPath()
-        path.moveTo(box.x() + box.width() * 0.20, box.y() + box.height() * 0.52)
-        path.lineTo(box.x() + box.width() * 0.42, box.y() + box.height() * 0.74)
-        path.lineTo(box.x() + box.width() * 0.80, box.y() + box.height() * 0.26)
-        painter.drawPath(path)
-        painter.end()
+        _paint_tick(self, QStyle.SubElement.SE_CheckBoxIndicator)
+
+
+class TickRadioButton(QRadioButton):
+    def __init__(self, text: str, parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        super().paintEvent(event)
+        _paint_tick(self, QStyle.SubElement.SE_RadioButtonIndicator)
 
 
 def build_stylesheet() -> str:
@@ -286,7 +304,7 @@ def build_stylesheet() -> str:
     }}
     QWidget {{
         color: {t['text']};
-        font-family: "Bahnschrift", "Segoe UI";
+        font-family: "{UI_FONT_FAMILY}";
         font-size: 10pt;
     }}
     QFrame#panel, QFrame.panel {{
@@ -314,7 +332,7 @@ def build_stylesheet() -> str:
     }}
     QLabel#status {{
         color: {t['text_muted']};
-        font-family: "Consolas", "Lucida Console";
+        font-family: "{UI_FONT_FAMILY}";
         font-size: 9pt;
     }}
     QPushButton {{
@@ -897,8 +915,8 @@ class AddSoundDialog(QDialog):
         self.name_entry = QLineEdit()
         layout.addWidget(self.name_entry)
 
-        self.file_radio = QRadioButton('Local file')
-        self.youtube_radio = QRadioButton('Video URL')
+        self.file_radio = TickRadioButton('Local file')
+        self.youtube_radio = TickRadioButton('Video URL')
         self.type_group = QButtonGroup(self)
         self.type_group.addButton(self.file_radio, 0)
         self.type_group.addButton(self.youtube_radio, 1)
@@ -911,8 +929,8 @@ class AddSoundDialog(QDialog):
             layout.addWidget(type_display)
         else:
             type_row = QHBoxLayout()
-            type_row.addWidget(self.file_radio)
             type_row.addWidget(self.youtube_radio)
+            type_row.addWidget(self.file_radio)
             type_row.addStretch()
             layout.addLayout(type_row)
 
@@ -987,7 +1005,7 @@ class AddSoundDialog(QDialog):
             if not self.start_time_entry.text().strip() or not self.end_time_entry.text().strip():
                 self._probe_timestamps(source.source, source.source_type, force=False)
         else:
-            self.file_radio.setChecked(True)
+            self.youtube_radio.setChecked(True)
 
         self.file_radio.toggled.connect(self._on_type_changed)
         self.youtube_radio.toggled.connect(self._on_type_changed)
@@ -1142,7 +1160,7 @@ class OnboardingDialog(QDialog):
         layout.setSpacing(12)
 
         self.title_label = QLabel()
-        self.title_label.setFont(parent.fonts.title if hasattr(parent, "fonts") else QFont("Segoe UI", 18))
+        self.title_label.setFont(parent.fonts.title if hasattr(parent, "fonts") else QFont(UI_FONT_FAMILY, 18, QFont.Weight.Bold))
         layout.addWidget(self.title_label)
 
         self.progress_label = QLabel()
@@ -1368,13 +1386,11 @@ class SoundboardApp(QMainWindow):
         self.hotkey_btn.clicked.connect(self._begin_hotkey_capture)
         hotkey_row.addWidget(self.hotkey_btn)
         hotkey_row.addWidget(self._field_label("Mode"))
-        self.hotkey_mode_menu = QComboBox()
-        self.hotkey_mode_menu.addItems(["Hold", "Press"])
-        self.hotkey_mode_menu.setCurrentText("Hold" if self._hotkey_mode == "hold" else "Press")
-        self.hotkey_mode_menu.setMinimumWidth(72)
-        self.hotkey_mode_menu.setMaximumWidth(110)
-        self.hotkey_mode_menu.currentTextChanged.connect(self._on_hotkey_mode_changed)
-        hotkey_row.addWidget(self.hotkey_mode_menu)
+        self.hotkey_mode_btn = QPushButton("Hold" if self._hotkey_mode == "hold" else "Press")
+        self.hotkey_mode_btn.setMinimumWidth(72)
+        self.hotkey_mode_btn.setMaximumWidth(110)
+        self.hotkey_mode_btn.clicked.connect(self._toggle_hotkey_mode)
+        hotkey_row.addWidget(self.hotkey_mode_btn)
         hotkey_row.addStretch()
         left.addLayout(hotkey_row)
 
@@ -1394,6 +1410,7 @@ class SoundboardApp(QMainWindow):
         left.addStretch()
 
         self.mic_mute_cb = TickCheckBox("Mute mic")
+        self.mic_mute_cb.setChecked(True)
         self.mic_mute_cb.toggled.connect(self._on_mic_mute)
         self.monitor_cb = TickCheckBox("Listen locally")
         self.monitor_cb.setChecked(self.engine.monitor_enabled)
@@ -1651,8 +1668,9 @@ class SoundboardApp(QMainWindow):
             play_text = f"Press {play_key} to toggle last sound"
         return f"{play_text} | {record_key} to record"
 
-    def _on_hotkey_mode_changed(self, label: str) -> None:
-        self._hotkey_mode = "hold" if label == "Hold" else "press"
+    def _toggle_hotkey_mode(self) -> None:
+        self._hotkey_mode = "press" if self._hotkey_mode == "hold" else "hold"
+        self.hotkey_mode_btn.setText("Hold" if self._hotkey_mode == "hold" else "Press")
         self._hotkey_hold = False
         self._update_hotkey_hint()
         self._persist_settings()
@@ -2310,6 +2328,8 @@ def main() -> None:
             QTimer.singleShot(0, app_ref[0], app_ref[0].bring_to_front)
 
     qt_app = QApplication(sys.argv)
+    load_space_grotesk()
+    qt_app.setFont(QFont(UI_FONT_FAMILY, 10))
     qt_app.setStyleSheet(build_stylesheet())
     enforce_single_instance(on_activate)
     window = SoundboardApp()
