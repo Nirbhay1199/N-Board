@@ -2,7 +2,7 @@
 ; Bundles NBoard.exe and the VB-Audio Virtual Cable driver.
 
 #define MyAppName "N board"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.0.1"
 #define MyAppPublisher "N board"
 #define MyAppExeName "NBoard.exe"
 #define VBCableSetup "VBCABLE_Setup_x64.exe"

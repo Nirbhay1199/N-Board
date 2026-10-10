@@ -50,6 +50,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from app_audio import SHARE_ALL_PID, list_playing_apps
 from audio_engine import (
     SAMPLE_RATE,
     AudioEngine,
@@ -1139,6 +1140,16 @@ ONBOARDING_PAGES: list[tuple[str, str]] = [
         "• Mute mic — mute your microphone in the mix",
     ),
     (
+        "Share an app",
+        "Open Share and choose one app, such as Spotify. "
+        "Apps you have open are listed there. A dot means that app is playing audio.\n\n"
+        "Turn on Send to cable. That audio is sent out through VB-Cable. "
+        "In Discord or another voice chat, set the microphone to CABLE Output.\n\n"
+        "Local is how loud you hear it in your headphones. "
+        "Sent is how loud other people hear it. "
+        "If the app is already playing on your headphones, lower Local so you do not hear it twice.",
+    ),
+    (
         "You are ready",
         "Open Settings to verify your devices, then add your first sounds.\n\n"
         "Your config and recordings are saved in Downloads\\NBoard.",
@@ -1255,7 +1266,11 @@ class SoundboardApp(QMainWindow):
             sound_gain=float(self.config_data.get("sound_gain", 0.8)),
             monitor_device=saved_listen or find_listen_device(exclude=saved_out),
             monitor_enabled=monitor_enabled,
+            share_local_gain=float(self.config_data.get("share_local_gain", 1.0)),
+            share_send_gain=float(self.config_data.get("share_send_gain", 1.0)),
         )
+        self._preferred_share_name = str(self.config_data.get("share_app_name") or "")
+        self._share_held_name = ""
         self._hotkey_vk = int(self.config_data.get("hotkey_vk", 0x56))
         self._record_hotkey_vk = int(self.config_data.get("record_hotkey_vk", 0x78))
         self._hotkey_mode = self.config_data.get("hotkey_mode", "hold")
@@ -1303,6 +1318,10 @@ class SoundboardApp(QMainWindow):
         self._playback_timer = QTimer(self)
         self._playback_timer.timeout.connect(self._poll_playback)
         self._playback_timer.start(200)
+
+        self._share_timer = QTimer(self)
+        self._share_timer.timeout.connect(self._refresh_share_apps)
+        self._share_timer.start(1000)
 
     def _maybe_show_onboarding(self) -> None:
         if self.config_data.get("onboarding_complete"):
@@ -1480,6 +1499,55 @@ class SoundboardApp(QMainWindow):
 
         root.addWidget(controls_panel)
 
+        share_panel = QFrame()
+        share_panel.setObjectName("panel")
+        share_layout = QVBoxLayout(share_panel)
+        share_layout.setContentsMargins(16, 10, 16, 12)
+        share_layout.setSpacing(8)
+        share_title = QLabel("SHARE")
+        share_title.setObjectName("sectionTitle")
+        share_layout.addWidget(share_title)
+
+        share_row = QHBoxLayout()
+        share_row.setSpacing(8)
+        self.share_menu = QComboBox()
+        self.share_menu.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.share_menu.currentIndexChanged.connect(self._on_share_app_changed)
+        self.share_cb = TickCheckBox("Send to cable")
+        self.share_cb.toggled.connect(self._on_share_toggled)
+        share_row.addWidget(self.share_menu, stretch=1)
+        share_row.addWidget(self.share_cb)
+        share_layout.addLayout(share_row)
+
+        share_faders = QHBoxLayout()
+        share_faders.setSpacing(18)
+        self._fader_local, self.share_local_slider = self._make_fader(
+            "Local",
+            self.engine.share_local_gain,
+            self._on_share_local,
+            label_width=52,
+        )
+        self._fader_sent, self.share_send_slider = self._make_fader(
+            "Sent",
+            self.engine.share_send_gain,
+            self._on_share_send,
+            label_width=52,
+        )
+        share_faders.addWidget(self._fader_local, stretch=1)
+        share_faders.addWidget(self._fader_sent, stretch=1)
+        share_layout.addLayout(share_faders)
+
+        self.share_hint = QLabel(
+            "Choose a specific app, such as Spotify, then send it through VB-Cable. "
+            "In Discord, set the microphone to CABLE Output. "
+            "Local plays on the Listen device in Settings. Sent is what others hear."
+        )
+        self.share_hint.setObjectName("muted")
+        self.share_hint.setWordWrap(True)
+        share_layout.addWidget(self.share_hint)
+        root.addWidget(share_panel)
+        self._refresh_share_apps()
+
         sounds_header = QHBoxLayout()
         sounds_title = QLabel("PADS")
         sounds_title.setObjectName("sectionTitle")
@@ -1532,6 +1600,7 @@ class SoundboardApp(QMainWindow):
         value: float,
         on_change,
         extra: QWidget | None = None,
+        label_width: int = 54,
     ) -> tuple[QWidget, QSlider]:
         box = QWidget()
         row = QHBoxLayout(box)
@@ -1539,7 +1608,7 @@ class SoundboardApp(QMainWindow):
         row.setSpacing(8)
         label = QLabel(name)
         label.setObjectName("muted")
-        label.setFixedWidth(54)
+        label.setFixedWidth(label_width)
         slider = QSlider(Qt.Orientation.Horizontal)
         slider.setRange(0, 200)
         slider.setValue(int(value * 100))
@@ -2275,6 +2344,161 @@ class SoundboardApp(QMainWindow):
         self.engine.master_volume = value / 100.0
         self._persist_settings()
 
+    def _share_label(self, name: str, pid: int, *, active: bool, unique: bool) -> str:
+        label = name if unique else f"{name} ({pid})"
+        if active:
+            label = f"● {label}"
+        return label
+
+    def _selected_share_pid(self) -> int | None:
+        if self.share_menu.count() == 0:
+            return None
+        pid = self.share_menu.currentData()
+        if pid is None:
+            return None
+        return SHARE_ALL_PID if int(pid) == -1 else int(pid)
+
+    def _share_choice_name(self) -> str:
+        text = self.share_menu.currentText().lstrip("● ").strip()
+        if " (" in text and text.endswith(")"):
+            text = text.rsplit(" (", 1)[0]
+        return text
+
+    def _refresh_share_apps(self) -> None:
+        notice = self.engine.poll_share()
+        if notice:
+            self.share_cb.blockSignals(True)
+            self.share_cb.setChecked(False)
+            self.share_cb.blockSignals(False)
+            self._share_held_name = ""
+            self._set_status(notice)
+            self._set_share_hint()
+
+        if self.share_menu.view().isVisible():
+            return
+
+        try:
+            apps = list_playing_apps()
+        except Exception:
+            apps = []
+        grouped: dict[str, list] = {}
+        for app in apps:
+            grouped.setdefault(app.name, []).append(app)
+        entries: list[tuple[int, str]] = [(-1, "Everything else playing")]
+        for app in apps:
+            entries.append(
+                (
+                    app.pid,
+                    self._share_label(
+                        app.name,
+                        app.pid,
+                        active=app.active,
+                        unique=len(grouped[app.name]) == 1,
+                    ),
+                )
+            )
+
+        sharing = self.engine.share_target()
+        if sharing not in (None, SHARE_ALL_PID) and all(pid != sharing for pid, _label in entries):
+            held = self._share_held_name or f"App {sharing}"
+            entries.append((sharing, held))
+
+        current_ids = [self.share_menu.itemData(i) for i in range(self.share_menu.count())]
+        current_labels = [self.share_menu.itemText(i) for i in range(self.share_menu.count())]
+        new_ids = [pid for pid, _label in entries]
+        new_labels = [label for _pid, label in entries]
+        if current_ids == new_ids and current_labels == new_labels:
+            return
+
+        selected = self.share_menu.currentData()
+        self.share_menu.blockSignals(True)
+        self.share_menu.clear()
+        for pid, label in entries:
+            self.share_menu.addItem(label, pid)
+        restore = sharing if sharing is not None else selected
+        if restore == SHARE_ALL_PID:
+            restore = -1
+        index = self.share_menu.findData(restore) if restore is not None else -1
+        if index < 0 and self._preferred_share_name:
+            for row in range(self.share_menu.count()):
+                if self.share_menu.itemText(row).lstrip("● ").split(" (")[0] == self._preferred_share_name:
+                    index = row
+                    break
+        if index >= 0:
+            self.share_menu.setCurrentIndex(index)
+        self.share_menu.blockSignals(False)
+
+    def _set_share_hint(self) -> None:
+        if self.engine.share_target() is None:
+            self.share_hint.setText(
+                "Choose a specific app, such as Spotify, then send it through VB-Cable. "
+                "In Discord, set the microphone to CABLE Output. "
+                "Local plays on the Listen device in Settings. Sent is what others hear."
+            )
+            return
+        name = self._share_choice_name()
+        self.share_hint.setText(
+            f"Sharing {name}. Others hear it on CABLE Output. "
+            "Lower Local if this app is already playing in your headphones."
+        )
+
+    def _on_share_toggled(self, enabled: bool) -> None:
+        if not enabled:
+            self.engine.set_share_target(None)
+            self._share_held_name = ""
+            self._set_share_hint()
+            return
+        pid = self._selected_share_pid()
+        if pid is None:
+            self.share_cb.blockSignals(True)
+            self.share_cb.setChecked(False)
+            self.share_cb.blockSignals(False)
+            return
+        try:
+            self.engine.set_share_target(pid)
+        except Exception as exc:
+            self.share_cb.blockSignals(True)
+            self.share_cb.setChecked(False)
+            self.share_cb.blockSignals(False)
+            QMessageBox.warning(self, "Share audio", str(exc))
+            return
+        self._share_held_name = self._share_choice_name()
+        if self._share_held_name and self._share_held_name != "Everything else playing":
+            self._preferred_share_name = self._share_held_name
+            self._persist_settings()
+        self._set_share_hint()
+
+    def _on_share_app_changed(self, _index: int) -> None:
+        if self.share_menu.signalsBlocked():
+            return
+        name = self._share_choice_name()
+        if name and name != "Everything else playing":
+            self._preferred_share_name = name
+            self._persist_settings()
+        if not self.share_cb.isChecked():
+            return
+        pid = self._selected_share_pid()
+        if pid is None:
+            return
+        try:
+            self.engine.set_share_target(pid)
+        except Exception as exc:
+            self.share_cb.blockSignals(True)
+            self.share_cb.setChecked(False)
+            self.share_cb.blockSignals(False)
+            QMessageBox.warning(self, "Share audio", str(exc))
+            return
+        self._share_held_name = self._share_choice_name()
+        self._set_share_hint()
+
+    def _on_share_local(self, value: int) -> None:
+        self.engine.set_share_local_gain(value / 100.0)
+        self._persist_settings()
+
+    def _on_share_send(self, value: int) -> None:
+        self.engine.share_send_gain = value / 100.0
+        self._persist_settings()
+
     def _persist_settings(self) -> None:
         settings = {
             "mic_device": self.engine.mic_device,
@@ -2284,6 +2508,9 @@ class SoundboardApp(QMainWindow):
             "mic_gain": self.engine.mic_gain,
             "sound_gain": self.engine.sound_gain,
             "master_volume": self.engine.master_volume,
+            "share_local_gain": self.engine.share_local_gain,
+            "share_send_gain": self.engine.share_send_gain,
+            "share_app_name": self._preferred_share_name,
             "hotkey_vk": self._hotkey_vk,
             "record_hotkey_vk": self._record_hotkey_vk,
             "hotkey_mode": self._hotkey_mode,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
@@ -19,6 +20,8 @@ from typing import Callable
 import numpy as np
 import sounddevice as sd
 import yt_dlp
+
+from app_audio import SHARE_ALL_PID, AppAudioTap
 
 SAMPLE_RATE = 48000
 CHANNELS = 2
@@ -82,6 +85,186 @@ def _ydl_js_opts() -> dict:
     if runtimes:
         opts["js_runtimes"] = runtimes
     return opts
+
+
+# Browser whose YouTube cookies last succeeded. None until a sign-in wall is cleared.
+_youtube_cookie_browser: str | None = None
+
+
+def _installed_cookie_browsers() -> list[str]:
+    """Browsers yt-dlp can read cookies from, in the order to try on Windows."""
+    local = Path(os.environ.get("LOCALAPPDATA", ""))
+    roaming = Path(os.environ.get("APPDATA", ""))
+    candidates = (
+        ("edge", local / "Microsoft" / "Edge" / "User Data"),
+        ("chrome", local / "Google" / "Chrome" / "User Data"),
+        ("brave", local / "BraveSoftware" / "Brave-Browser" / "User Data"),
+        ("chromium", local / "Chromium" / "User Data"),
+        ("vivaldi", local / "Vivaldi" / "User Data"),
+        ("opera", roaming / "Opera Software" / "Opera Stable"),
+        ("firefox", roaming / "Mozilla" / "Firefox"),
+    )
+    return [name for name, path in candidates if path.is_dir()]
+
+
+def _is_youtube_auth_error(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    return any(
+        marker in text
+        for marker in (
+            "sign in to confirm",
+            "not a bot",
+            "cookies-from-browser",
+            "login details are needed",
+        )
+    )
+
+
+def _is_cookie_read_error(exc: BaseException) -> bool:
+    text = str(exc).lower()
+    if _is_youtube_auth_error(exc):
+        return False
+    return any(marker in text for marker in ("cookie", "decrypt", "dpapi"))
+
+
+def _copy_shared_read(src: str, dst: str) -> None:
+    """Copy a file another process still has open, such as a browser cookie database."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.CreateFileW.argtypes = [
+        wintypes.LPCWSTR,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+    ]
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.ReadFile.argtypes = [
+        wintypes.HANDLE,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+        wintypes.LPVOID,
+    ]
+    kernel32.ReadFile.restype = wintypes.BOOL
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+
+    invalid = wintypes.HANDLE(-1).value
+    handle = kernel32.CreateFileW(src, 0x80000000, 0x1 | 0x2 | 0x4, None, 3, 0x80, None)
+    if handle == invalid or not handle:
+        raise OSError(ctypes.get_last_error(), f"Could not read {src}")
+    try:
+        with open(dst, "wb") as out:
+            while True:
+                buf = ctypes.create_string_buffer(1024 * 1024)
+                read = wintypes.DWORD()
+                if not kernel32.ReadFile(handle, buf, len(buf), ctypes.byref(read), None):
+                    raise OSError(ctypes.get_last_error(), f"Could not read {src}")
+                if read.value == 0:
+                    break
+                out.write(buf.raw[: read.value])
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+_locked_cookie_copy_installed = False
+
+
+def _enable_locked_cookie_copy() -> None:
+    """Let yt-dlp read a Chromium cookie database while that browser is still open."""
+    global _locked_cookie_copy_installed
+    if _locked_cookie_copy_installed or sys.platform != "win32":
+        return
+
+    import sqlite3
+
+    import yt_dlp.cookies as cookies
+
+    original = cookies._open_database_copy
+
+    def _open_database_copy(database_path, tmpdir):
+        try:
+            return original(database_path, tmpdir)
+        except OSError as exc:
+            winerror = getattr(exc, "winerror", None)
+            if getattr(exc, "errno", None) != 13 and winerror not in (5, 32, 33):
+                raise
+        database_copy_path = os.path.join(tmpdir, "temporary.sqlite")
+        _copy_shared_read(database_path, database_copy_path)
+        for suffix in ("-wal", "-shm"):
+            sidecar = f"{database_path}{suffix}"
+            if os.path.exists(sidecar):
+                try:
+                    _copy_shared_read(sidecar, database_copy_path + suffix)
+                except OSError:
+                    pass
+        connection = sqlite3.connect(database_copy_path)
+        return connection.cursor()
+
+    cookies._open_database_copy = _open_database_copy
+    _locked_cookie_copy_installed = True
+
+
+def _extract_youtube_info(source: str, **extra: object) -> dict:
+    """Resolve a YouTube URL. Retry with local browser cookies if YouTube demands a sign-in."""
+    global _youtube_cookie_browser
+    _enable_locked_cookie_copy()
+
+    order: list[str | None] = []
+    if _youtube_cookie_browser:
+        order.append(_youtube_cookie_browser)
+    order.append(None)
+
+    tried: set[str | None] = set()
+    auth_failure = False
+    last_exc: Exception | None = None
+    index = 0
+    while index < len(order):
+        browser = order[index]
+        index += 1
+        if browser in tried:
+            continue
+        tried.add(browser)
+
+        opts = _ydl_js_opts()
+        opts.update(extra)
+        if browser:
+            opts["cookiesfrombrowser"] = (browser,)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(source, download=False)
+            if not info:
+                raise RuntimeError("YouTube returned no audio for this link.")
+            if browser:
+                _youtube_cookie_browser = browser
+            return info
+        except Exception as exc:
+            last_exc = exc
+            if _is_youtube_auth_error(exc):
+                auth_failure = True
+                if browser == _youtube_cookie_browser:
+                    _youtube_cookie_browser = None
+                for name in _installed_cookie_browsers():
+                    if name not in tried and name not in order:
+                        order.append(name)
+                continue
+            if browser is not None and _is_cookie_read_error(exc):
+                continue
+            raise
+
+    if auth_failure:
+        raise RuntimeError(
+            "YouTube asked you to sign in. Open YouTube in Microsoft Edge or Chrome, "
+            "sign in, then try this sound again."
+        ) from last_exc
+    if last_exc:
+        raise last_exc
+    raise RuntimeError("YouTube returned no audio for this link.")
 
 
 class SourceType(str, Enum):
@@ -158,9 +341,7 @@ def probe_media_duration(source: str, source_type: SourceType) -> float | None:
             hours, minutes, seconds = match.groups()
             return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
 
-        ydl_opts = {**_ydl_js_opts(), "skip_download": True}
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(source, download=False)
+        info = _extract_youtube_info(source, skip_download=True)
         duration = info.get("duration") if info else None
         return float(duration) if duration else None
     except Exception:
@@ -523,15 +704,12 @@ def resolve_audio_url(source: str, source_type: SourceType) -> tuple[str, str | 
             raise FileNotFoundError(f"Audio file not found: {path}")
         return str(path.resolve()), None
 
-    ydl_opts = {
-        **_ydl_js_opts(),
-        "format": "bestaudio/best",
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(source, download=False)
-        headers = info.get("http_headers") or {}
-        header_str = "".join(f"{key}: {value}\r\n" for key, value in headers.items()) or None
-        return info["url"], header_str
+    info = _extract_youtube_info(source, format="bestaudio/best")
+    headers = info.get("http_headers") or {}
+    header_str = "".join(f"{key}: {value}\r\n" for key, value in headers.items()) or None
+    if not info.get("url"):
+        raise RuntimeError("YouTube returned no audio for this link.")
+    return info["url"], header_str
 
 
 def _segment_duration_args(start_time: float | None, end_time: float | None) -> list[str]:
@@ -867,6 +1045,8 @@ class AudioEngine:
         sound_gain: float = DEFAULT_YT_GAIN,
         monitor_device: int | None = None,
         monitor_enabled: bool = False,
+        share_local_gain: float = 1.0,
+        share_send_gain: float = 1.0,
     ):
         self.mic_device, self.output_device = find_compatible_devices(mic_device, output_device)
         self.master_volume = master_volume
@@ -875,6 +1055,11 @@ class AudioEngine:
         self.mic_muted = True
         self.monitor_enabled = monitor_enabled
         self.monitor_device = monitor_device or find_listen_device(exclude=self.output_device)
+        self.share_local_gain = share_local_gain
+        self.share_send_gain = share_send_gain
+        self._share_pid: int | None = None
+        self._share_tap: AppAudioTap | None = None
+        self.share_error = ""
 
         self._players: dict[str, _SlotPlayer] = {}
         self._players_lock = threading.Lock()
@@ -984,7 +1169,13 @@ class AudioEngine:
             raise RuntimeError(f"Could not open audio devices: {exc}") from exc
 
         self._engine_running = True
-        self._start_monitor()
+        self._sync_monitor()
+        if self._share_pid is not None:
+            try:
+                self._start_share_tap()
+            except Exception as exc:
+                self.share_error = str(exc)
+                self._share_pid = None
 
     def stop_engine(self) -> None:
         if self._recording:
@@ -997,6 +1188,7 @@ class AudioEngine:
                     pass
                 self._system_recorder = None
         self.stop_all()
+        self._stop_share_tap()
         self._stop_monitor()
         self._close_streams()
         self._engine_running = False
@@ -1126,23 +1318,91 @@ class AudioEngine:
             return 0.0
         return time.monotonic() - self._record_started_at
 
+    def set_share_target(self, pid: int | None) -> None:
+        """Send one app to the cable. None stops. 0 sends every other app."""
+        self._stop_share_tap()
+        self._share_pid = pid
+        self.share_error = ""
+        if pid is None or not self._engine_running:
+            self._sync_monitor()
+            return
+        try:
+            self._start_share_tap()
+        except Exception:
+            self._share_pid = None
+            self._sync_monitor()
+            raise
+
+    def share_target(self) -> int | None:
+        return self._share_pid
+
+    def poll_share(self) -> str | None:
+        """Return a message when sharing stops on its own, such as the app closing."""
+        tap = self._share_tap
+        if tap is not None and tap.ended_reason:
+            reason = tap.ended_reason
+            self.set_share_target(None)
+            return reason
+        if self.share_error:
+            reason = self.share_error
+            self.share_error = ""
+            return reason
+        return None
+
+    def set_share_local_gain(self, gain: float) -> None:
+        self.share_local_gain = gain
+        self._sync_monitor()
+
+    def _start_share_tap(self) -> None:
+        pid = self._share_pid
+        if pid is None:
+            return
+        if pid == SHARE_ALL_PID:
+            tap = AppAudioTap(os.getpid(), include_process=False)
+        else:
+            tap = AppAudioTap(pid, include_process=True)
+        tap.start()
+        self._share_tap = tap
+        self._sync_monitor()
+
+    def _stop_share_tap(self) -> None:
+        tap = self._share_tap
+        self._share_tap = None
+        if tap is not None:
+            tap.stop()
+
     def set_monitor_enabled(self, enabled: bool) -> None:
         self.monitor_enabled = enabled
+        self._sync_monitor()
+
+    def set_monitor_device(self, device_index: int | None) -> None:
+        self.monitor_device = device_index
         if not self._engine_running:
             return
-        if enabled:
+        if self._wants_monitor():
             self._start_monitor()
         else:
             self._stop_monitor()
 
-    def set_monitor_device(self, device_index: int | None) -> None:
-        self.monitor_device = device_index
-        if self.monitor_enabled and self._engine_running:
-            self._start_monitor()
+    def _wants_monitor(self) -> bool:
+        if self.monitor_device is None or self.monitor_device == self.output_device:
+            return False
+        if self.monitor_enabled:
+            return True
+        return self._share_tap is not None and self.share_local_gain > 0
+
+    def _sync_monitor(self) -> None:
+        if not self._engine_running:
+            return
+        if self._wants_monitor():
+            if self._monitor_stream is None:
+                self._start_monitor()
+        else:
+            self._stop_monitor()
 
     def _start_monitor(self) -> None:
         self._stop_monitor()
-        if not self.monitor_enabled or self.monitor_device is None:
+        if self.monitor_device is None:
             return
         if self.monitor_device == self.output_device:
             return
@@ -1211,12 +1471,23 @@ class AudioEngine:
             mic = indata[:, :1] if indata.shape[1] > 1 else indata
             mic_mix = mic * self.mic_gain
 
-        listen_mix = sound_mix * self.master_volume
+        app_mix = None
+        tap = self._share_tap
+        if tap is not None:
+            app_mix = tap.read(frames)
+
+        listen_mix = np.zeros((frames, CHANNELS), dtype=np.float32)
+        if self.monitor_enabled:
+            listen_mix += sound_mix * self.master_volume
+        if app_mix is not None and self.share_local_gain:
+            listen_mix += app_mix * self.share_local_gain
         listen_peak = float(np.max(np.abs(listen_mix))) if listen_mix.size else 0.0
         if listen_peak > 1.0:
             listen_mix = listen_mix / listen_peak
 
         mixed = (sound_mix + mic_mix) * self.master_volume
+        if app_mix is not None and self.share_send_gain:
+            mixed = mixed + app_mix * self.share_send_gain
 
         # Limit instead of hard-clipping: scale the block down if it exceeds
         # full scale, so high gain settings can't distort the output.
@@ -1225,6 +1496,6 @@ class AudioEngine:
             mixed /= peak
         outdata[:] = mixed
 
-        if self.monitor_enabled and self._monitor_stream is not None:
+        if self._monitor_stream is not None:
             with self._monitor_lock:
                 self._monitor_queue.append(listen_mix.copy())
