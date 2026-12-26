@@ -19,8 +19,34 @@ and similar apps through VB-Audio Virtual Cable.
 - [VB-Audio Virtual Cable](https://vb-audio.com/Cable/)
 - For running from source: Python 3.12 and the packages in `requirements.txt`
 
-VB-Cable is a separate donationware driver. Install it from the official site
-and reboot if Windows asks. N board does not ship that driver.
+N board needs VB-Cable so Discord, Valorant, and other apps can hear the mix.
+The N board installer does **not** install VB-Cable. Install that driver
+yourself, as shown below.
+
+## Install from a GitHub release
+
+1. Open the [latest release](https://github.com/Nirbhay1199/N-Board/releases/latest).
+2. Download `NBoard-Setup.exe`.
+3. Run the installer and finish the setup wizard.
+4. Install VB-Cable next, then reboot if Windows asks.
+
+The release download is the installer only.
+
+## Install VB-Cable
+
+1. Download the Windows package from [https://vb-audio.com/Cable/](https://vb-audio.com/Cable/).
+2. Unzip it to a folder.
+3. Right-click `VBCABLE_Setup_x64.exe` and choose **Run as administrator**.
+4. Click **Install Driver** and wait until setup says it finished.
+5. Reboot the PC.
+
+After the reboot, Windows should show these devices:
+
+- **CABLE Input (VB-Audio Virtual Cable)** — playback
+- **CABLE Output (VB-Audio Virtual Cable)** — recording
+
+VB-Cable is donationware from VB-Audio. Credit and downloads stay on
+[vb-audio.com](https://vb-audio.com/Cable/).
 
 ## Audio setup
 
