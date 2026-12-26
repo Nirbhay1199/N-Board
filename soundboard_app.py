@@ -65,6 +65,7 @@ from audio_engine import (
     parse_timestamp,
     probe_media_duration,
     resolve_default_devices,
+    resolve_saved_device,
     save_wav_mono,
 )
 from hotkey_listener import HotkeyListener, vk_to_label
@@ -176,8 +177,10 @@ def load_config() -> dict:
 
 def save_config(data: dict) -> None:
     path = config_path()
-    with open(path, "w", encoding="utf-8") as f:
+    tmp_path = path.with_suffix(".json.tmp")
+    with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
+    tmp_path.replace(path)
 
 
 def config_to_sources(config: dict) -> list[SoundSource]:
@@ -1107,7 +1110,7 @@ ONBOARDING_PAGES: list[tuple[str, str]] = [
         "N board mixes your microphone and sound clips, then sends the audio to "
         "other apps through VB-Audio Virtual Cable.\n\n"
         "Use it in Discord, Google Meet, games, or anywhere you select "
-        "CABLE Input as your microphone.",
+        "CABLE Output as your microphone.",
     ),
     (
         "Set up audio devices",
@@ -1115,7 +1118,7 @@ ONBOARDING_PAGES: list[tuple[str, str]] = [
         "• Microphone — your real mic\n"
         "• Output — CABLE Input (VB-Audio Virtual Cable)\n"
         "• Listen on — your headphones or speakers\n\n"
-        "In other apps, set the microphone to CABLE Input so they hear "
+        "In other apps, set the microphone to CABLE Output so they hear "
         "your mic plus soundboard clips.",
     ),
     (
@@ -1250,10 +1253,26 @@ class SoundboardApp(QMainWindow):
         self._add_sound_btn: AddSoundTile | None = None
         self._grid_columns = 1
 
-        saved_mic = self.config_data.get("mic_device")
-        saved_out = self.config_data.get("output_device")
-        saved_listen = self.config_data.get("listen_device")
+        saved_mic = resolve_saved_device(
+            self.config_data.get("mic_device"),
+            self.config_data.get("mic_device_name"),
+            kind="input",
+        )
+        saved_out = resolve_saved_device(
+            self.config_data.get("output_device"),
+            self.config_data.get("output_device_name"),
+            kind="output",
+        )
+        saved_listen = resolve_saved_device(
+            self.config_data.get("listen_device"),
+            self.config_data.get("listen_device_name"),
+            kind="output",
+        )
         monitor_enabled = bool(self.config_data.get("monitor_enabled", False))
+        self._mic_muted = bool(self.config_data.get("mic_muted", True))
+        self._share_enabled_pref = bool(self.config_data.get("share_enabled", False))
+        self._share_all_pref = bool(self.config_data.get("share_all", False))
+        self._share_restore_pending = self._share_enabled_pref
 
         if saved_mic is None or saved_out is None:
             saved_mic, saved_out, saved_listen = resolve_default_devices()
@@ -1269,6 +1288,7 @@ class SoundboardApp(QMainWindow):
             share_local_gain=float(self.config_data.get("share_local_gain", 1.0)),
             share_send_gain=float(self.config_data.get("share_send_gain", 1.0)),
         )
+        self.engine.set_mic_muted(self._mic_muted)
         self._preferred_share_name = str(self.config_data.get("share_app_name") or "")
         self._share_held_name = ""
         self._hotkey_vk = int(self.config_data.get("hotkey_vk", 0x56))
@@ -1429,7 +1449,7 @@ class SoundboardApp(QMainWindow):
         left.addStretch()
 
         self.mic_mute_cb = TickCheckBox("Mute mic")
-        self.mic_mute_cb.setChecked(True)
+        self.mic_mute_cb.setChecked(self._mic_muted)
         self.mic_mute_cb.toggled.connect(self._on_mic_mute)
         self.monitor_cb = TickCheckBox("Listen locally")
         self.monitor_cb.setChecked(self.engine.monitor_enabled)
@@ -2083,6 +2103,7 @@ class SoundboardApp(QMainWindow):
                 or self.config_data.get("listen_device") is None
             ):
                 self._persist_settings()
+            self._try_restore_share()
         except Exception as exc:
             if attempt + 1 < max_attempts:
                 self._apply_default_devices()
@@ -2330,7 +2351,9 @@ class SoundboardApp(QMainWindow):
             self._apply_devices(self.engine.mic_device, idx)
 
     def _on_mic_mute(self, muted: bool) -> None:
+        self._mic_muted = muted
         self.engine.set_mic_muted(muted)
+        self._persist_settings()
 
     def _on_mic_gain(self, value: int) -> None:
         self.engine.mic_gain = value / 100.0
@@ -2371,8 +2394,11 @@ class SoundboardApp(QMainWindow):
             self.share_cb.setChecked(False)
             self.share_cb.blockSignals(False)
             self._share_held_name = ""
+            self._share_restore_pending = False
+            self._share_enabled_pref = False
             self._set_status(notice)
             self._set_share_hint()
+            self._persist_settings()
 
         if self.share_menu.view().isVisible():
             return
@@ -2408,6 +2434,7 @@ class SoundboardApp(QMainWindow):
         new_ids = [pid for pid, _label in entries]
         new_labels = [label for _pid, label in entries]
         if current_ids == new_ids and current_labels == new_labels:
+            self._try_restore_share()
             return
 
         selected = self.share_menu.currentData()
@@ -2427,6 +2454,7 @@ class SoundboardApp(QMainWindow):
         if index >= 0:
             self.share_menu.setCurrentIndex(index)
         self.share_menu.blockSignals(False)
+        self._try_restore_share()
 
     def _set_share_hint(self) -> None:
         if self.engine.share_target() is None:
@@ -2442,11 +2470,46 @@ class SoundboardApp(QMainWindow):
             "Lower Local if this app is already playing in your headphones."
         )
 
+    def _try_restore_share(self) -> None:
+        if not self._share_restore_pending or not hasattr(self, "share_cb"):
+            return
+        if self.share_cb.isChecked():
+            self._share_restore_pending = False
+            return
+        if not self.engine.is_running:
+            return
+
+        if self._share_all_pref:
+            index = self.share_menu.findData(-1)
+        else:
+            index = -1
+            preferred = self._preferred_share_name
+            if preferred:
+                for row in range(self.share_menu.count()):
+                    label = self.share_menu.itemText(row).lstrip("● ").split(" (")[0]
+                    if label == preferred:
+                        index = row
+                        break
+        if index < 0:
+            return
+
+        self.share_menu.blockSignals(True)
+        self.share_menu.setCurrentIndex(index)
+        self.share_menu.blockSignals(False)
+        self.share_cb.setChecked(True)
+        self._share_restore_pending = False
+        if not self.share_cb.isChecked():
+            self._share_enabled_pref = False
+            self._persist_settings()
+
     def _on_share_toggled(self, enabled: bool) -> None:
         if not enabled:
             self.engine.set_share_target(None)
             self._share_held_name = ""
+            self._share_restore_pending = False
+            self._share_enabled_pref = False
             self._set_share_hint()
+            self._persist_settings()
             return
         pid = self._selected_share_pid()
         if pid is None:
@@ -2463,16 +2526,22 @@ class SoundboardApp(QMainWindow):
             QMessageBox.warning(self, "Share audio", str(exc))
             return
         self._share_held_name = self._share_choice_name()
-        if self._share_held_name and self._share_held_name != "Everything else playing":
+        self._share_all_pref = self._share_held_name == "Everything else playing"
+        self._share_enabled_pref = True
+        if self._share_held_name and not self._share_all_pref:
             self._preferred_share_name = self._share_held_name
-            self._persist_settings()
+        self._persist_settings()
         self._set_share_hint()
 
     def _on_share_app_changed(self, _index: int) -> None:
         if self.share_menu.signalsBlocked():
             return
         name = self._share_choice_name()
-        if name and name != "Everything else playing":
+        if name == "Everything else playing":
+            self._share_all_pref = True
+            self._persist_settings()
+        elif name:
+            self._share_all_pref = False
             self._preferred_share_name = name
             self._persist_settings()
         if not self.share_cb.isChecked():
@@ -2486,6 +2555,8 @@ class SoundboardApp(QMainWindow):
             self.share_cb.blockSignals(True)
             self.share_cb.setChecked(False)
             self.share_cb.blockSignals(False)
+            self._share_enabled_pref = False
+            self._persist_settings()
             QMessageBox.warning(self, "Share audio", str(exc))
             return
         self._share_held_name = self._share_choice_name()
@@ -2499,24 +2570,65 @@ class SoundboardApp(QMainWindow):
         self.engine.share_send_gain = value / 100.0
         self._persist_settings()
 
+    def _device_name(self, device_index: int | None) -> str:
+        if device_index is None:
+            return ""
+        try:
+            import sounddevice as sd
+
+            return str(sd.query_devices(device_index)["name"])
+        except Exception:
+            return ""
+
+    def _share_enabled_to_save(self) -> bool:
+        if getattr(self, "share_cb", None) is not None and self.share_cb.isChecked():
+            return True
+        return bool(self._share_restore_pending or self._share_enabled_pref)
+
+    def _window_settings(self) -> dict:
+        if not self.isVisible():
+            return {
+                "window_maximized": bool(self.config_data.get("window_maximized", True)),
+                "window_x": int(self.config_data.get("window_x", 80)),
+                "window_y": int(self.config_data.get("window_y", 80)),
+                "window_w": int(self.config_data.get("window_w", 780)),
+                "window_h": int(self.config_data.get("window_h", 680)),
+            }
+        geo = self.normalGeometry() if self.isMaximized() else self.geometry()
+        return {
+            "window_maximized": self.isMaximized(),
+            "window_x": geo.x(),
+            "window_y": geo.y(),
+            "window_w": geo.width(),
+            "window_h": geo.height(),
+        }
+
     def _persist_settings(self) -> None:
         settings = {
             "mic_device": self.engine.mic_device,
             "output_device": self.engine.output_device,
             "listen_device": self.engine.monitor_device,
+            "mic_device_name": self._device_name(self.engine.mic_device),
+            "output_device_name": self._device_name(self.engine.output_device),
+            "listen_device_name": self._device_name(self.engine.monitor_device),
             "monitor_enabled": self.engine.monitor_enabled,
+            "mic_muted": bool(self.engine.mic_muted),
             "mic_gain": self.engine.mic_gain,
             "sound_gain": self.engine.sound_gain,
             "master_volume": self.engine.master_volume,
             "share_local_gain": self.engine.share_local_gain,
             "share_send_gain": self.engine.share_send_gain,
             "share_app_name": self._preferred_share_name,
+            "share_enabled": self._share_enabled_to_save(),
+            "share_all": bool(self._share_all_pref),
             "hotkey_vk": self._hotkey_vk,
             "record_hotkey_vk": self._record_hotkey_vk,
             "hotkey_mode": self._hotkey_mode,
             "onboarding_complete": bool(self.config_data.get("onboarding_complete", False)),
+            **self._window_settings(),
         }
-        save_config(sources_to_config(self.sources, settings))
+        self.config_data = sources_to_config(self.sources, settings)
+        save_config(self.config_data)
 
     def _persist(self) -> None:
         self._persist_settings()
@@ -2527,13 +2639,30 @@ class SoundboardApp(QMainWindow):
         self.raise_()
         self.activateWindow()
 
+    def show_saved_or_maximized(self) -> None:
+        maximized = bool(self.config_data.get("window_maximized", True))
+        width = self.config_data.get("window_w")
+        height = self.config_data.get("window_h")
+        if not maximized and width and height:
+            self.setGeometry(
+                int(self.config_data.get("window_x", 80)),
+                int(self.config_data.get("window_y", 80)),
+                int(width),
+                int(height),
+            )
+            self.show()
+            return
+        self.showMaximized()
+
     def closeEvent(self, event) -> None:  # noqa: N802
-        self._hotkey_listener.stop()
-        if self.engine.is_recording():
-            self.engine.stop_recording()
-        self.engine.stop_engine()
-        self._persist_settings()
-        event.accept()
+        try:
+            self._hotkey_listener.stop()
+            if self.engine.is_recording():
+                self.engine.stop_recording()
+            self.engine.stop_engine()
+        finally:
+            self._persist_settings()
+            event.accept()
 
 
 def sd_name(device_index: int | None) -> str:
@@ -2561,7 +2690,7 @@ def main() -> None:
     enforce_single_instance(on_activate)
     window = SoundboardApp()
     app_ref.append(window)
-    window.showMaximized()
+    window.show_saved_or_maximized()
     sys.exit(qt_app.exec())
 
 

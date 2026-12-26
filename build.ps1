@@ -70,4 +70,5 @@ if (-not (Test-Path $denoExe)) {
 Write-Host ""
 Write-Host "Built: dist\NBoard.exe"
 Write-Host ""
-Write-Host "To create the full installer (N board + VB-Cable), run: .\build-installer.ps1"
+Write-Host "To create the installer, run: .\build-installer.ps1"
+Write-Host "Install VB-Cable separately from https://vb-audio.com/Cable/"

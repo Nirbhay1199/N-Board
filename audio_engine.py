@@ -587,6 +587,65 @@ def list_output_devices() -> list[tuple[int, str]]:
     return wasapi or devices
 
 
+def find_device_by_name(name: str | None, *, kind: str) -> int | None:
+    """Find a current device index from a saved name. Prefer WASAPI matches."""
+    if not name:
+        return None
+    target = name.strip().lower()
+    if not target:
+        return None
+
+    matches: list[tuple[int, int]] = []
+    for index, device in enumerate(sd.query_devices()):
+        if kind == "input" and device["max_input_channels"] <= 0:
+            continue
+        if kind == "output" and device["max_output_channels"] <= 0:
+            continue
+        device_name = str(device["name"]).lower()
+        if device_name != target and target not in device_name and device_name not in target:
+            continue
+        score = 0
+        if device_name == target:
+            score += 10
+        if _is_wasapi_device(index):
+            score += 5
+        matches.append((score, index))
+
+    if not matches:
+        return None
+    matches.sort(reverse=True)
+    return matches[0][1]
+
+
+def resolve_saved_device(
+    index: int | None,
+    name: str | None,
+    *,
+    kind: str,
+) -> int | None:
+    """Restore a device from its saved name, falling back to a still-valid index."""
+    found = find_device_by_name(name, kind=kind)
+    if found is not None:
+        return found
+    if index is None:
+        return None
+    try:
+        device_index = int(index)
+        info = sd.query_devices(device_index)
+    except Exception:
+        return None
+    if kind == "input" and info["max_input_channels"] <= 0:
+        return None
+    if kind == "output" and info["max_output_channels"] <= 0:
+        return None
+    if name:
+        current = str(info["name"]).lower()
+        saved = name.strip().lower()
+        if saved not in current and current not in saved:
+            return None
+    return device_index
+
+
 def _is_loopback_mic_name(name: str) -> bool:
     lowered = name.lower()
     if any(skip in lowered for skip in ("microphone", " mic", "array", "cable output")):

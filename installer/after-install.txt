@@ -1,0 +1,14 @@
+N board is installed.
+
+Install VB-Audio Virtual Cable before using N board with Discord, Valorant, or
+another voice app:
+
+https://vb-audio.com/Cable/
+
+Then set devices like this:
+
+- N board Output: CABLE Input (VB-Audio Virtual Cable)
+- Discord or Valorant microphone: CABLE Output (VB-Audio Virtual Cable)
+- Headphones: your real headset
+
+VB-Cable is donationware from VB-Audio and is not included in this installer.

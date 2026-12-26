@@ -1,6 +1,7 @@
-resources/icon.ico
 .venv/
 __pycache__/
+*.pyc
+.env
 build/
 dist/
 vendor/ffmpeg/

@@ -1,13 +1,6 @@
-# Build NBoard.exe and create NBoard-Setup.exe (includes VB-Cable driver).
+# Build NBoard.exe and create NBoard-Setup.exe.
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
-
-$driverDir = Join-Path $PSScriptRoot "driver"
-$driverExe = Join-Path $driverDir "VBCABLE_Setup_x64.exe"
-$driverInf = Join-Path $driverDir "vbMmeCable64_win10.inf"
-if (-not (Test-Path $driverExe) -or -not (Test-Path $driverInf)) {
-    throw "VB-Cable package is incomplete. Extract the full VB-Cable ZIP into the driver folder (EXE, INF, SYS, and CAT files)."
-}
 
 Write-Host "Building NBoard.exe..."
 & (Join-Path $PSScriptRoot "build.ps1")
@@ -46,5 +39,5 @@ if (-not (Test-Path $setupExe)) {
 Write-Host ""
 Write-Host "Built: dist\NBoard-Setup.exe"
 Write-Host "  - Installs N board to Program Files"
-Write-Host "  - Installs VB-Audio Virtual Cable driver"
 Write-Host "  - Creates Start Menu shortcut"
+Write-Host "  - Does not install VB-Cable. Get it from https://vb-audio.com/Cable/"
